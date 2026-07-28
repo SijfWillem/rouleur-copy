@@ -82,7 +82,7 @@ const state = {
   gain: 0, loss: 0,     // meters
 };
 
-let map, routeLayer, routeCasing, fallbackLayer, previewLayer, hoverMarker, sightLayer, startMarker, stopsLayer;
+let map, routeLayer, routeCasing, fallbackLayer, previewLayer, escapeLayer, hoverMarker, sightLayer, startMarker, stopsLayer;
 let routeColorLayer;
 const baseLayers = {}; // street | satellite | terrain
 let activeBase = "street";
@@ -170,6 +170,8 @@ function initMap() {
   // Layered so the route reads on any background: dark casing under, faint
   // hover-preview, then the bright route on top.
   previewLayer = L.polyline([], { color: "#2dd4bf", weight: 4, opacity: 0.75, dashArray: "2 7", lineCap: "round" }).addTo(map);
+  // The urban run-out of a previewed ride, so the boring bit is visible first.
+  escapeLayer = L.polyline([], { color: "#d9483b", weight: 5, opacity: 0.8, dashArray: "1 6", lineCap: "round" }).addTo(map);
   routeCasing = L.polyline([], { color: "#10070a", weight: 9, opacity: 0.45, lineCap: "round", lineJoin: "round" }).addTo(map);
   routeLayer = L.polyline([], { color: "#ff6b35", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round" }).addTo(map);
   routeColorLayer = L.layerGroup().addTo(map); // gradient/surface multi-segment colouring, drawn over routeLayer
@@ -1669,14 +1671,18 @@ function miniThumb(coords) {
 }
 
 function renderOptionCard(opt, i) {
+  const a = opt.analysis || {};
+  const lights = a.lights || 0;
+  const escape = a.escapeM == null ? "stays urban" : `${(a.escapeM / 1000).toFixed(1)} km to open road`;
   const card = document.createElement("button");
-  card.className = "route-card";
+  card.className = "route-card" + (i === 0 ? " route-best" : "");
   card.dataset.idx = String(i);
   card.innerHTML = `
     <div class="route-thumb">${miniThumb(opt.coords)}</div>
     <div class="route-meta">
-      <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km</span>
-      <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${escapeHTML(opt.town || "open country")}</span> · 👁 ${opt.sights.length} · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
+      <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km${i === 0 ? '<span class="route-badge">best</span>' : ""}</span>
+      <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${escapeHTML(opt.town || "open country")}</span> · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
+      <span class="route-facts">🚦 ${lights} · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac</span>
     </div>`;
   card.addEventListener("click", () => selectOption(i));
   card.addEventListener("mouseenter", () => showPreview(opt));
@@ -1687,9 +1693,15 @@ function renderOptionCard(opt, i) {
 // Faintly trace a candidate loop on the map while its card is hovered.
 function showPreview(opt) {
   previewLayer.setLatLngs(opt.coords.map((c) => [c[1], c[0]]));
+  // Highlight start -> exitPoint: everything before the ride gets good.
+  const exit = opt.exitPoint;
+  if (!exit || !opt.coords.length) { escapeLayer.setLatLngs([]); return; }
+  const idx = findCoordIndices([{ lat: exit.lat, lon: exit.lon }], opt.coords)[0];
+  escapeLayer.setLatLngs(opt.coords.slice(0, Math.max(2, idx + 1)).map((c) => [c[1], c[0]]));
 }
 function hidePreview() {
   previewLayer.setLatLngs([]);
+  escapeLayer.setLatLngs([]);
 }
 
 function selectOption(i) {
