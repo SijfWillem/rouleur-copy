@@ -1487,9 +1487,20 @@ function clearSights() { if (sightLayer) sightLayer.clearLayers(); }
 const PROBE_BEARINGS = 6;
 const PROBE_MAX_M = 8000;
 const GENERATE_DEADLINE_MS = 45000;
+// Smallest target distance the generator can actually serve. Below this the
+// probe reach's floor (2*ESCAPE_RUN_M = 3000 m, see probeEscapeCorridors)
+// cannot satisfy MAX_ESCAPE_SHARE (escape + return <= half the ride): the
+// break-even point is 2*3000 / 0.5 = 12 km, rounded up to the next slider
+// step for margin. Below it, generation would reliably hit the distance gate
+// or the "no corridor clears" fallback rather than a usable ride.
+const GEN_DIST_MIN_KM = 15;
 
 async function probeEscapeCorridors(start, targetM) {
-  const reach = Math.min(PROBE_MAX_M, targetM * 0.25);
+  // Floored at 2x the escape-run length: below that, no probe could ever
+  // clear ESCAPE_RUN_M's worth of open road even in principle, so short
+  // targets (the distance input's minimum lets riders ask for very little)
+  // would fail to find a corridor by construction, not by bad luck.
+  const reach = Math.max(2 * ESCAPE_RUN_M, Math.min(PROBE_MAX_M, targetM * 0.25));
   const bearings = Array.from({ length: PROBE_BEARINGS }, (_, i) => (i * 360) / PROBE_BEARINGS);
   const probes = [];
   // Two at a time: BRouter is a free public service.
@@ -1549,6 +1560,10 @@ async function routeCandidate({ start, corridor, variant, targetM, places, wantM
 async function generateLoops() {
   const km = parseFloat(el.genDist.value);
   if (!(km > 0)) { setGen("Enter a target distance first.", true); return; }
+  if (km < GEN_DIST_MIN_KM) {
+    setGen(`Enter at least ${GEN_DIST_MIN_KM} km — shorter rides can't clear a corridor out of town.`, true);
+    return;
+  }
 
   const targetM = km * 1000;
   const start = startPoint();
@@ -1591,6 +1606,10 @@ async function generateLoops() {
   ]);
   const places = placeData.places;
   const networkPoints = placeData.networkPoints;
+  // rankCorridors falls back to its best-available ranking (escapeCost null
+  // on every entry) when no probe cleared the escape-run threshold at all —
+  // these rides stay urban by construction, not by bad luck, so say so.
+  const corridorsStayUrban = corridors.length > 0 && corridors.every((c) => c.escapeCost == null);
   // The probing + Overpass phase alone can eat the whole budget on a slow
   // connection. Left unchecked, the candidate loop below breaks on its first
   // iteration and the rider gets the same generic "couldn't plot rides here"
@@ -1657,7 +1676,7 @@ async function generateLoops() {
   const best = genOptions[0];
   const escapeKm = best.analysis.escapeM == null ? null : (best.analysis.escapeM / 1000).toFixed(1);
   setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready, best first`
-    + (escapeKm ? ` · open road after ${escapeKm} km` : " · these stay fairly urban")
+    + (escapeKm && !corridorsStayUrban ? ` · open road after ${escapeKm} km` : " · these stay fairly urban")
     + (relaxed ? " · distances are off target here" : ""));
   toast(`Best ride: ${(best.distance / 1000).toFixed(1)} km, ${best.analysis.lights} traffic light${best.analysis.lights === 1 ? "" : "s"}`, "success");
 }
@@ -2588,9 +2607,9 @@ function bumpDist() {
 }
 
 function syncGenDist(value) {
-  const v = Math.max(1, Math.min(300, Math.round(value || 0)));
+  const v = Math.max(GEN_DIST_MIN_KM, Math.min(300, Math.round(value || 0)));
   el.genDist.value = String(v);
-  el.genSlider.value = String(Math.max(5, Math.min(150, v)));
+  el.genSlider.value = String(Math.max(GEN_DIST_MIN_KM, Math.min(150, v)));
   el.genDistLabel.textContent = `${v} km`;
   bumpDist();
 }
@@ -2644,7 +2663,7 @@ function bind() {
     el.genDistLabel.textContent = `${el.genDist.value || 0} km`;
     bumpDist();
     const v = parseFloat(el.genDist.value);
-    if (v >= 5 && v <= 150) el.genSlider.value = String(Math.round(v));
+    if (v >= GEN_DIST_MIN_KM && v <= 150) el.genSlider.value = String(Math.round(v));
     scheduleSavePrefs();
   });
   el.genBtn.addEventListener("click", generateLoops);

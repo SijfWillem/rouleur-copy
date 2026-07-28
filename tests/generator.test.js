@@ -28,6 +28,30 @@ test("rankCorridors counts traffic lights against a corridor", () => {
   assert.equal(ranked[0].bearing, 90);
 });
 
+// ---------- rankCorridors: fallback when nothing clears ----------
+// The spec promises "no corridor clears within the probe distance ->
+// continue with the best available" — reachable on ordinary input (a target
+// under 6 km, or a start point in a genuinely large town), not just an edge
+// case, so it must actually produce a ranking instead of an empty array.
+const urbanProbe = (bearing, stopsPerKm) => ({ bearing, analysis: { escapeM: null, lights: 0, stopsPerKm } });
+
+test("rankCorridors falls back to ranking by probe lights per km when nothing escapes", () => {
+  const ranked = rankCorridors([urbanProbe(0, 0.9), urbanProbe(90, 0.2), urbanProbe(180, 0.5)], 40000);
+  assert.deepEqual(ranked.map((c) => c.bearing), [90, 180, 0], "quietest probed leg first");
+  assert.ok(ranked.every((c) => c.escapeCost === null), "fallback entries are not real escape costs");
+});
+
+test("rankCorridors: the fallback never fires when at least one corridor genuinely escapes", () => {
+  const ranked = rankCorridors([urbanProbe(0, 0.1), probe(90, 2000, 0)], 40000);
+  assert.deepEqual(ranked.map((c) => c.bearing), [90], "the real escape wins, the urban one is dropped as usual");
+});
+
+test("rankCorridors: the too-expensive filter is not confused with the no-escape fallback", () => {
+  // A corridor that DID escape but is too far for the target must still be
+  // dropped outright, not treated as "nothing escaped".
+  assert.deepEqual(rankCorridors([probe(0, 6000)], 20000), []);
+});
+
 test("chooseTurnaround prefers a landmark near the wanted distance", () => {
   const start = { lat: 52.37, lon: 4.895 };
   const candidates = [

@@ -719,8 +719,21 @@ const MAX_ESCAPE_SHARE = 0.5;
 const TURNAROUND_SECTOR = 42; // degrees either side of the corridor bearing
 
 function rankCorridors(probes, targetM) {
-  return (probes || [])
-    .filter((p) => p && p.analysis && p.analysis.escapeM != null)
+  const list = (probes || []).filter((p) => p && p.analysis);
+  const escaped = list.filter((p) => p.analysis.escapeM != null);
+  if (!escaped.length) {
+    // Nothing cleared within the probe distance at all — every bearing stayed
+    // urban for its whole probed reach. Rather than hard-failing (there is
+    // nothing to gate on distance-cost when nothing escaped), keep the best
+    // of what was tried anyway, ranked by probe lights per km, so the
+    // generator can still produce rides — honestly reported as staying urban
+    // — instead of refusing outright. escapeCost stays null so callers can
+    // tell this is the fallback ranking, not a real escape cost.
+    return list
+      .map((p) => ({ ...p, escapeCost: null }))
+      .sort((a, b) => (a.analysis.stopsPerKm || 0) - (b.analysis.stopsPerKm || 0));
+  }
+  return escaped
     .filter((p) => 2 * p.analysis.escapeM <= MAX_ESCAPE_SHARE * targetM)
     .map((p) => ({ ...p, escapeCost: p.analysis.escapeM + (p.analysis.lights || 0) * LIGHT_COST_M }))
     .sort((a, b) => a.escapeCost - b.escapeCost);
