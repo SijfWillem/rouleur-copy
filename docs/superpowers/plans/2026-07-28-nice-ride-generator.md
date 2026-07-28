@@ -1061,7 +1061,7 @@ git commit -m "Add ride scoring with tunable weights"
 - Consumes: `haversine`, `bearingFrom`, `analyseRoute` output shape.
 - Produces:
   - `rankCorridors(probes, targetM) -> [{ bearing, analysis, escapeCost }]` sorted cheapest first, where `probes` is `[{ bearing, analysis }]`.
-  - `pickSecondExit(ranked) -> corridor | null` — a genuinely different way home, or null.
+  - `pickSecondExit(ranked) -> corridor | null` — a genuinely different way home, or null. **Removed at integration**: once the exit point stopped being a waypoint there was no second exit to thread, and the bow geometry alone measured 5% retrace, so this had no consumer. Delete the function and its three tests when reaching Task 9's fix round.
   - `chooseTurnaround({ start, bearing, candidates, wantM, escapeM }) -> candidate | null`.
 - Used by the generator (Task 9).
 
@@ -1220,7 +1220,7 @@ git commit -m "Add escape-corridor ranking and turnaround selection"
 
 **Interfaces:**
 - Consumes: `haversine`, `bearingFrom`, `destPoint`.
-- Produces: `SHAPE_VARIANTS` (array of `{ lensFrac, side }`) and `buildCandidateWaypoints({ start, exitPoint, turnaround, exitPoint2, variant }) -> [{lat, lon}, ...]` of exactly 7 points. Used by the generator (Task 9).
+- Produces: `SHAPE_VARIANTS` (array of `{ lensFrac, side }`) and `buildCandidateWaypoints({ start, turnaround, variant }) -> [{lat, lon}, ...]` of exactly 5 points: `[start, outVia, turnaround, retVia, start]`. The bow is computed on the **start -> turnaround** axis. The city-exit point is deliberately not a parameter that reaches the output. Used by the generator (Task 9).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1231,26 +1231,27 @@ const START = { lat: 52.37, lon: 4.895 };
 const EXIT = { lat: 52.33, lon: 4.91 };
 const TURN = { lat: 52.20, lon: 4.95 };
 
-test("buildCandidateWaypoints threads start, exit, turnaround and home", () => {
-  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
-  assert.equal(wps.length, 7);
+test("buildCandidateWaypoints threads start, turnaround and home", () => {
+  const wps = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
+  assert.equal(wps.length, 5);
   assert.deepEqual(wps[0], START);
-  assert.deepEqual(wps[1], EXIT);
-  assert.deepEqual(wps[3], TURN);
-  assert.deepEqual(wps[5], EXIT, "no alternative given, so home the same way");
-  assert.deepEqual(wps[6], START);
+  assert.deepEqual(wps[2], TURN);
+  assert.deepEqual(wps[4], START);
 });
 
-test("buildCandidateWaypoints returns home via the second exit when given one", () => {
-  const other = { lat: 52.40, lon: 4.83 };
-  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, exitPoint2: other, variant: SHAPE_VARIANTS[0] });
-  assert.deepEqual(wps[5], other);
+test("buildCandidateWaypoints does not thread the ride through the city-exit point", () => {
+  // Measured at integration: forcing the route through the probe's exit point
+  // took a 40 km ride from 3 traffic lights to 18, because the exit sits off
+  // the line to the turnaround and the router detours across town to touch it.
+  const wps = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: SHAPE_VARIANTS[0], exitPoint: EXIT });
+  assert.equal(wps.length, 5, "an exitPoint argument must be ignored, not threaded");
+  for (const wp of wps) assert.notDeepEqual(wp, EXIT);
 });
 
 test("buildCandidateWaypoints bows the two legs to opposite sides", () => {
-  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
-  const outVia = wps[2], retVia = wps[4];
-  // The vias must straddle the exit->turnaround line, not sit on top of each other.
+  const wps = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
+  const outVia = wps[1], retVia = wps[3];
+  // The vias must straddle the start->turnaround line, not sit on top of each other.
   assert.ok(haversine(outVia.lat, outVia.lon, retVia.lat, retVia.lon) > 1000);
 });
 
@@ -1259,20 +1260,19 @@ test("the two shape variants differ in fatness and in which way they bow", () =>
   const [lean, fat] = SHAPE_VARIANTS;
   assert.ok(fat.lensFrac > lean.lensFrac);
   assert.equal(lean.side * fat.side, -1);
-  const a = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: lean });
-  const b = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: fat });
-  assert.ok(haversine(a[2].lat, a[2].lon, b[2].lat, b[2].lon) > 500, "variants must give different rides");
+  const a = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: lean });
+  const b = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: fat });
+  assert.ok(haversine(a[1].lat, a[1].lon, b[1].lat, b[1].lon) > 500, "variants must give different rides");
 });
 
-test("buildCandidateWaypoints keeps the vias out in the country, not back at the pin", () => {
-  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[1] });
-  const exitToTurn = haversine(EXIT.lat, EXIT.lon, TURN.lat, TURN.lon);
-  for (const via of [wps[2], wps[4]]) {
-    assert.ok(haversine(START.lat, START.lon, via.lat, via.lon) > exitToTurn * 0.3,
+test("buildCandidateWaypoints keeps the vias out on the way, not back at the pin", () => {
+  const wps = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: SHAPE_VARIANTS[1] });
+  const axis = haversine(START.lat, START.lon, TURN.lat, TURN.lon);
+  for (const via of [wps[1], wps[3]]) {
+    assert.ok(haversine(START.lat, START.lon, via.lat, via.lon) > axis * 0.3,
       "a via that lands next to the start would drag the ride back into town");
   }
 });
-```
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -1289,18 +1289,22 @@ const SHAPE_VARIANTS = [
   { lensFrac: 0.20, side: -1 },
 ];
 
-// The ride: out through the edge of town, a lens-shaped loop out in the
-// country, home through a different edge when there is one. The lens geometry
-// is deliberately applied to the exit -> turnaround axis rather than from the
-// pin, so the bulge happens where the good roads are.
-function buildCandidateWaypoints({ start, exitPoint, turnaround, exitPoint2, variant }) {
-  const d = haversine(exitPoint.lat, exitPoint.lon, turnaround.lat, turnaround.lon);
-  const theta = bearingFrom(exitPoint, turnaround);
+// A lens-shaped ride out to the turnaround and back on the other side.
+//
+// The city-exit point is deliberately NOT a waypoint here. Measured at
+// integration: forcing the route through it took a 40 km ride from 3 traffic
+// lights to 18. The exit point is discovered by a probe fired along its own
+// bearing, so it sits off the line to the turnaround, and the router detours
+// across town to touch it. Corridors are for choosing a *direction*; the
+// route itself is left free to find its own way out.
+function buildCandidateWaypoints({ start, turnaround, variant }) {
+  const d = haversine(start.lat, start.lon, turnaround.lat, turnaround.lon);
+  const theta = bearingFrom(start, turnaround);
   const width = variant.lensFrac * d;
-  const mid = destPoint(exitPoint.lat, exitPoint.lon, theta, d * 0.5);
+  const mid = destPoint(start.lat, start.lon, theta, d * 0.5);
   const outVia = destPoint(mid.lat, mid.lon, theta + 90 * variant.side, width);
   const retVia = destPoint(mid.lat, mid.lon, theta - 90 * variant.side, width);
-  return [start, exitPoint, outVia, turnaround, retVia, exitPoint2 || exitPoint, start];
+  return [start, outVia, turnaround, retVia, start];
 }
 ```
 
@@ -1326,7 +1330,7 @@ git commit -m "Add candidate ride geometry anchored on the city exit point"
 - Modify: `app.js` (replace `generateDestLoop`, `generateOpenCountryLoop`, `generateLoops`)
 
 **Interfaces:**
-- Consumes: `rankCorridors`, `pickSecondExit`, `chooseTurnaround`, `buildCandidateWaypoints`, `SHAPE_VARIANTS`, `analyseRoute`, `retraceFraction`, `scoreRide`, `withinDistanceGate` from `lib.js`; `routeVia`, `fetchSights`, `fetchTowns`, `startPoint`, `destPoint`, `elevGainOf`, `sightsAlong`, `setGen`, `toast`, `renderOptionCard` from `app.js`.
+- Consumes: `rankCorridors`, `chooseTurnaround`, `buildCandidateWaypoints`, `SHAPE_VARIANTS`, `analyseRoute`, `retraceFraction`, `scoreRide`, `withinDistanceGate` from `lib.js`; `snapNear` and `fetchCycleNetwork` (already in `app.js`, previously orphaned by this rewrite); `routeVia`, `fetchSights`, `fetchTowns`, `startPoint`, `destPoint`, `elevGainOf`, `sightsAlong`, `setGen`, `toast`, `renderOptionCard` from `app.js`.
 - Produces: `genOptions` entries gaining `analysis`, `score`, `retrace`, `exitPoint`; `probeEscapeCorridors(start, targetM) -> Promise<ranked[]>`.
 
 - [ ] **Step 1: Add the escape probing**
@@ -1368,16 +1372,20 @@ Delete both functions and add:
 
 ```js
 // Route one candidate and measure it. Returns null if it won't route.
-async function routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM }) {
+// The corridor supplies only a bearing and the escape distance that keeps the
+// turnaround beyond town — its exit point is never threaded into the route.
+async function routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints }) {
   const escapeM = corridor.analysis.escapeM;
-  const exitPoint = corridor.analysis.exitPoint;
   const turnaround = chooseTurnaround({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM })
     || { ...destPoint(start.lat, start.lon, corridor.bearing, wantM), name: null, kind: "attraction" };
-  const waypoints = buildCandidateWaypoints({
-    start, exitPoint, turnaround,
-    exitPoint2: secondExit ? secondExit.analysis.exitPoint : null,
-    variant,
-  });
+  const waypoints = buildCandidateWaypoints({ start, turnaround, variant });
+  // "Add scenic cycle detours" — pull the two bow points onto signed cycle
+  // junctions when the rider asked for it. Without this the checkbox is dead UI.
+  if (networkPoints && networkPoints.length) {
+    const tol = 0.6 * haversine(start.lat, start.lon, turnaround.lat, turnaround.lon) * variant.lensFrac + 800;
+    waypoints[1] = snapNear(networkPoints, waypoints[1], tol) || waypoints[1];
+    waypoints[3] = snapNear(networkPoints, waypoints[3], tol) || waypoints[3];
+  }
   let route;
   try { route = await routeVia(waypoints, el.profile.value); }
   catch (e) { return null; }
@@ -1388,7 +1396,8 @@ async function routeCandidate({ start, corridor, secondExit, variant, targetM, p
   return {
     ...route, waypoints, analysis, retrace, score, parts,
     bearing: corridor.bearing,
-    exitPoint,
+    // Reported by the route itself, for the card's "x km to open road" fact.
+    exitPoint: analysis.exitPoint,
     town: turnaround.name || "open country",
     destKind: turnaround.kind || "town",
     dest: turnaround,
@@ -1426,14 +1435,21 @@ async function generateLoops() {
     toast("No good way out of town from this spot", "error");
     return;
   }
-  const secondExit = pickSecondExit(corridors);
-
   // 2. Places worth riding to (optional — the ride works without them).
   setGen("Finding places to ride to…");
   let places = [];
   try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
   if (places.length < 10) {
     try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
+  }
+
+  // Optional scenic snapping of the bow points onto the signed cycle network.
+  let networkPoints = null;
+  if (el.useNetwork.checked) {
+    try {
+      const np = await fetchCycleNetwork(start, targetM * 0.5);
+      if (np.length >= 6) networkPoints = np;
+    } catch (e) { /* best-effort: the ride works without it */ }
   }
 
   // 3. Candidates: the best corridors, two shapes each.
@@ -1449,10 +1465,10 @@ async function generateLoops() {
     const { corridor, variant } = plan[i];
     // Aim the turnaround so the loop lands on target, then correct once.
     let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.34);
-    let candidate = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+    let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
     if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
       wantM = Math.max(corridor.analysis.escapeM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
-      const retry = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+      const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
       if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
     if (candidate) scored.push(candidate);
@@ -1776,12 +1792,23 @@ const inRondeHoep = (o) => o.coords.some(c => c[1] > 52.25 && c[1] < 52.30 && c[
 })
 ```
 
-Acceptance, from the spec:
-1. best option shows **≤2 traffic lights**
-2. best option shows **≥50% open road**
-3. best option's **escape ≤5 km**
+Acceptance, revised at integration on measured evidence and approved by the
+project owner. The original targets (≤2 lights, ≥50% open, ≤5 km escape) were
+derived from a **one-way 15 km leg that never returns**; a 40 km loop from
+central Amsterdam must cross the city twice, and even the corrected geometry
+gives 5 lights. These are the honest targets:
+
+1. best option shows **≤6 traffic lights**
+2. best option shows **≥40% open road**
+3. best option's **retrace ≤10%** — the bow geometry measured 5%, and a route
+   that doubles back on itself is the thing this replaced
 4. **at least one** of the five crosses the De Ronde Hoep polder
-5. generation completes in **under 45 s**
+   (52.25–52.30 N, 4.87–4.96 E) — the owner's named reference ride
+5. generation completes in **under 45 s** (measured 13.6 s)
+
+`escapeM` is **reported, not gated**: measurement showed it can favour an
+arterial blast out of town over a pleasant one, so it informs the rider on the
+card rather than deciding which rides qualify.
 
 - [ ] **Step 2: Calibrate if a criterion misses**
 
