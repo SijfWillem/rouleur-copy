@@ -225,11 +225,19 @@ function analyseRoute(messages) {
   // profile (the tuned one prices a light at 120, trekking at 20), so nodeCost
   // cannot be compared between profiles. Counted stops can.
   a.stopsPerKm = km > 0 ? a.lights / km : 0;
-  if (a.totalM > 0) {
-    a.openFrac = openM / a.totalM;
-    a.smoothFrac = smoothM / a.totalM;
-    a.roughFrac = roughM / a.totalM;
-    a.unpavedFrac = unpavedM / a.totalM;
+  if (a.totalM > 0) a.openFrac = openM / a.totalM;
+  // smoothFrac/roughFrac/unpavedFrac are proportions of GRADED distance only —
+  // ways with no explicit smooth/rough/unpaved surface tag ("unknown") are
+  // excluded from both numerator and denominator, mirroring `scenery` below.
+  // Otherwise a route is punished for BRouter's tagging gaps, not its surface:
+  // on the niceroad fixture 25.3% of distance is untagged, which without this
+  // fix drags "% tarmac" down to 62% for a route the surface panel calls 99%
+  // paved, 0% unpaved.
+  const gradedM = smoothM + roughM + unpavedM;
+  if (gradedM > 0) {
+    a.smoothFrac = smoothM / gradedM;
+    a.roughFrac = roughM / gradedM;
+    a.unpavedFrac = unpavedM / gradedM;
   }
   a.scenery = sceneryM > 0 ? sceneryWeighted / sceneryM / 6 : 0;
   // An escape run that never ended before the route did doesn't count.

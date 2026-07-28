@@ -208,6 +208,27 @@ test("analyseRoute fractions are proportions that never exceed 1", () => {
   }
 });
 
+test("analyseRoute: smoothFrac/roughFrac/unpavedFrac sum to ~1 when any distance is graded", () => {
+  // Untagged ("unknown") ways must be excluded from the denominator, exactly
+  // like scenery already is — otherwise BRouter's tagging gaps get counted as
+  // "unpaved" or "rough" and the tarmac score is punished for nothing the
+  // route actually did. Real fixture: niceroad is 25.3% untagged.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const sum = nice.smoothFrac + nice.roughFrac + nice.unpavedFrac;
+  assert.ok(Math.abs(sum - 1) < 1e-9, `sum = ${sum}`);
+});
+
+test("analyseRoute: an entirely-untagged route yields 0 for all three surface fractions, no NaN", () => {
+  const t = table([
+    row({ lat: 52.000, lon: 4.000, dist: 1000, tags: "highway=unclassified" }),
+    row({ lat: 52.010, lon: 4.000, dist: 1000, tags: "highway=track" }),
+  ]);
+  const a = analyseRoute(t);
+  assert.equal(a.smoothFrac, 0);
+  assert.equal(a.roughFrac, 0);
+  assert.equal(a.unpavedFrac, 0);
+});
+
 test("analyseRoute reports a scenery score from the estimated_* classes", () => {
   // The tuned profile requests these tags; they are present in its fixture.
   assert.ok(analyseRoute(fixture("niceroad").messages).scenery > 0);
