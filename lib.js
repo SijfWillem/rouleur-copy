@@ -95,6 +95,7 @@ const speedOf = (value) => {
 
 const SMOOTH_SURFACE_WAY = /^(asphalt|concrete|concrete:plates|chipseal|paved)$/;
 const ROUGH_SURFACE_WAY = /^(paving_stones|sett|cobblestone|bricks|wood|metal)$/;
+const UNPAVED_SURFACE_WAY = /^(unpaved|gravel|fine_gravel|compacted|ground|dirt|earth|grass|sand|mud|pebblestone|rock|clay)$/;
 const BAD_SMOOTHNESS = /^(bad|very_bad|horrible|very_horrible|impassable)$/;
 const URBAN_CLASS = new Set(["residential", "living_street", "service"]);
 const OPEN_CLASS = new Set(["unclassified", "tertiary", "secondary"]);
@@ -111,7 +112,7 @@ function classifyWay(tags) {
   const rough = BAD_SMOOTHNESS.test(t.smoothness || "");
 
   let grade = "unknown";
-  if (UNPAVED_SURFACE.test(surface)) grade = "unpaved";
+  if (UNPAVED_SURFACE_WAY.test(surface)) grade = "unpaved";
   else if (ROUGH_SURFACE_WAY.test(surface)) grade = "rough";
   else if (SMOOTH_SURFACE_WAY.test(surface)) grade = rough ? "rough" : "smooth";
   else if (rough) grade = "rough";

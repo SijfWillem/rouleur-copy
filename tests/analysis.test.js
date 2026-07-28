@@ -61,3 +61,13 @@ test("classifyWay tolerates empty tags", () => {
   assert.equal(w.open, false);
   assert.equal(w.surface, "unknown");
 });
+
+test("classifyWay: cobblestone is rough, not unpaved", () => {
+  assert.equal(classifyWay("highway=residential surface=cobblestone").surface, "rough");
+});
+
+test("classifyWay: an unlit rural cobbled lane is not open road", () => {
+  const w = classifyWay("highway=unclassified surface=cobblestone");
+  assert.equal(w.urbanish, true);
+  assert.equal(w.open, false);
+});
