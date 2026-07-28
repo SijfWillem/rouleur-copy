@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { rankCorridors, pickSecondExit, chooseTurnaround } = require("../lib.js");
+const { buildCandidateWaypoints, SHAPE_VARIANTS, haversine } = require("../lib.js");
 
 const probe = (bearing, escapeM, lights = 0) => ({ bearing, analysis: { escapeM, lights } });
 
@@ -66,4 +67,50 @@ test("chooseTurnaround refuses landmarks outside the corridor", () => {
 
 test("chooseTurnaround tolerates an empty candidate list", () => {
   assert.equal(chooseTurnaround({ start: { lat: 52, lon: 4 }, bearing: 0, candidates: [], wantM: 1e4, escapeM: 0 }), null);
+});
+
+const START = { lat: 52.37, lon: 4.895 };
+const EXIT = { lat: 52.33, lon: 4.91 };
+const TURN = { lat: 52.20, lon: 4.95 };
+
+test("buildCandidateWaypoints threads start, exit, turnaround and home", () => {
+  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
+  assert.equal(wps.length, 7);
+  assert.deepEqual(wps[0], START);
+  assert.deepEqual(wps[1], EXIT);
+  assert.deepEqual(wps[3], TURN);
+  assert.deepEqual(wps[5], EXIT, "no alternative given, so home the same way");
+  assert.deepEqual(wps[6], START);
+});
+
+test("buildCandidateWaypoints returns home via the second exit when given one", () => {
+  const other = { lat: 52.40, lon: 4.83 };
+  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, exitPoint2: other, variant: SHAPE_VARIANTS[0] });
+  assert.deepEqual(wps[5], other);
+});
+
+test("buildCandidateWaypoints bows the two legs to opposite sides", () => {
+  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[0] });
+  const outVia = wps[2], retVia = wps[4];
+  // The vias must straddle the exit->turnaround line, not sit on top of each other.
+  assert.ok(haversine(outVia.lat, outVia.lon, retVia.lat, retVia.lon) > 1000);
+});
+
+test("the two shape variants differ in fatness and in which way they bow", () => {
+  assert.equal(SHAPE_VARIANTS.length, 2);
+  const [lean, fat] = SHAPE_VARIANTS;
+  assert.ok(fat.lensFrac > lean.lensFrac);
+  assert.equal(lean.side * fat.side, -1);
+  const a = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: lean });
+  const b = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: fat });
+  assert.ok(haversine(a[2].lat, a[2].lon, b[2].lat, b[2].lon) > 500, "variants must give different rides");
+});
+
+test("buildCandidateWaypoints keeps the vias out in the country, not back at the pin", () => {
+  const wps = buildCandidateWaypoints({ start: START, exitPoint: EXIT, turnaround: TURN, variant: SHAPE_VARIANTS[1] });
+  const exitToTurn = haversine(EXIT.lat, EXIT.lon, TURN.lat, TURN.lon);
+  for (const via of [wps[2], wps[4]]) {
+    assert.ok(haversine(START.lat, START.lon, via.lat, via.lon) > exitToTurn * 0.3,
+      "a via that lands next to the start would drag the ride back into town");
+  }
 });

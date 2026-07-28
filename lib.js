@@ -733,6 +733,28 @@ function chooseTurnaround({ start, bearing, candidates, wantM, escapeM }) {
   return best;
 }
 
+// ---------- Candidate ride geometry ----------
+// Two ride shapes per corridor: one lean and bowing one way, one fatter and
+// bowing the other, so the five presented options aren't all the same ride.
+const SHAPE_VARIANTS = [
+  { lensFrac: 0.12, side: 1 },
+  { lensFrac: 0.20, side: -1 },
+];
+
+// The ride: out through the edge of town, a lens-shaped loop out in the
+// country, home through a different edge when there is one. The lens geometry
+// is deliberately applied to the exit -> turnaround axis rather than from the
+// pin, so the bulge happens where the good roads are.
+function buildCandidateWaypoints({ start, exitPoint, turnaround, exitPoint2, variant }) {
+  const d = haversine(exitPoint.lat, exitPoint.lon, turnaround.lat, turnaround.lon);
+  const theta = bearingFrom(exitPoint, turnaround);
+  const width = variant.lensFrac * d;
+  const mid = destPoint(exitPoint.lat, exitPoint.lon, theta, d * 0.5);
+  const outVia = destPoint(mid.lat, mid.lon, theta + 90 * variant.side, width);
+  const retVia = destPoint(mid.lat, mid.lon, theta - 90 * variant.side, width);
+  return [start, exitPoint, outVia, turnaround, retVia, exitPoint2 || exitPoint, start];
+}
+
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -750,5 +772,6 @@ if (typeof module !== "undefined" && module.exports) {
     retraceFraction,
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
     rankCorridors, pickSecondExit, chooseTurnaround,
+    SHAPE_VARIANTS, buildCandidateWaypoints,
   };
 }
