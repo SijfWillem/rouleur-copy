@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - **No ES modules in web files.** `import`/`export` is blocked on `file://` origins and opening `index.html` directly is a supported way to run this app. Every new web file is a classic `<script>`, exposing top-level `function`/`const` declarations, with a `if (typeof module !== "undefined" && module.exports)` tail so Node can require it. Node-only developer scripts that the browser never loads (e.g. `tests/fixtures/capture.mjs`) may use ESM freely.
-- **No new runtime or dev dependencies.** No `package.json`. Tests run with `node --test tests/`.
+- **No new runtime or dev dependencies.** No `package.json`. Tests run with `node --test tests/*.test.js`.
 - **All distances are metres.** Matches `state.distance` and `haversine`. Only display converts to km.
 - **BRouter and Overpass are free public services.** Reuse `fetchReliable`; never more than 3 concurrent routing requests.
 - **localStorage keys stay `pedalplotter.routes.v1` / `pedalplotter.prefs.v1`.** Existing saved routes and prefs must keep working.

@@ -1,4 +1,4 @@
-// Geometry + waypoint helpers. Run with: node --test tests/
+// Geometry + waypoint helpers. Run with: node --test tests/*.test.js
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {

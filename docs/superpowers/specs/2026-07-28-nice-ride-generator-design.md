@@ -130,18 +130,26 @@ a response the generator already pays for.
 generateLoops()
  ├ Phase 1 · Escape probes
  │    6 bearings, every 60°, each a single route:
- │      start → destPoint(bearing, min(8 km, 0.25 × target))
+ │      start → destPoint(bearing, max(2×ESCAPE_RUN_M, min(8 km, 0.25 × target)))
+ │    (the floor exists so a short target still probes far enough to clear the
+ │    1500 m escape-run threshold at all — below it no probe could qualify by
+ │    construction)
  │    analyseRoute() on each → escapeM + exitPoint
- │    ⇒ corridors ranked by escape cost; corridors that never clear are marked
- │    corridors whose escape is too expensive for the target are dropped:
- │      reject when 2 × escapeM > 0.5 × targetM (otherwise a 20 km ride would
- │      be nothing but getting out of town and back)
+ │    ⇒ corridors ranked by escape cost. If NOT ONE bearing escaped town at
+ │      all within its probe reach, rank the raw probes by lights/km instead
+ │      and use those — an honest "stays urban" fallback rather than an empty
+ │      list. Otherwise, corridors whose escape is too expensive for the
+ │      target are dropped: reject when 2 × escapeM > 0.5 × targetM (otherwise
+ │      a 20 km ride would be nothing but getting out of town and back)
  ├ Phase 2 · Candidates
- │    best 3 corridors × 2 shape variants:
+ │    best 3 corridors × 3 shape variants, spread across the top 2 turnarounds
+ │    per corridor (chooseTurnarounds, ranked by |distance − wantM|):
  │      [start, outVia, turnaround, retVia, start]
  │    outVia / retVia bow off the start→turnaround axis.
- │    The 2 variants are {lensFrac 0.12, bow left} and {lensFrac 0.20, bow
- │    right} — one lean, one fat, mirrored
+ │    The 3 variants are {lensFrac 0.12, bow left}, {lensFrac 0.20, bow
+ │    right} and {lensFrac 0.32, bow left} — lean, fat, fatter still. Variants
+ │    0 and 2 ride to the best-scoring turnaround, variant 1 to the runner-up,
+ │    so not every shape shares one destination
  │    turnaround: a landmark or town when Overpass provides one that is
  │    *beyond the edge of town* (farther from start than the corridor's
  │    escapeM) and within ±42° of the corridor bearing; else a synthetic
@@ -220,7 +228,7 @@ criteria below.
 | `classifyWay(tags)` | `{ urbanish, open, surface: "smooth"\|"rough"\|"unpaved"\|"unknown", forest, river }` from one `WayTags` string |
 | `analyseRoute(messages)` | `{ totalM, lights, crossings, nodeCost, nodeCostPerKm, stopsPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }` |
 | `retraceFraction(coords)` | share of distance on 60 m grid cells visited more than once |
-| `scoreRide({ analysis, distance, targetM, retrace })` | `{ score, parts }` |
+| `scoreRide({ analysis, retrace })` | `{ score, parts }` |
 | `SCORE_WEIGHTS` | the weights below, in one place, tunable |
 
 All distances are **metres**, matching the rest of the codebase (`state.distance`,
@@ -230,8 +238,10 @@ All distances are **metres**, matching the rest of the codebase (`state.distance
 `escapeM` is the cumulative distance, walking the route from its start, at the
 beginning of the first **contiguous ≥1500 m** stretch containing no
 traffic-light node and no `urbanish` segment. `exitPoint` is that stretch's
-first coordinate — a real point on the road, reused as a waypoint. If no such
-stretch exists, both are `null` and the candidate counts as "never escapes".
+first coordinate — a real point on the road, reported on the card as the "x km
+to open road" fact, but **never threaded back in as a waypoint** (see below —
+forcing the route through it made things worse). If no such stretch exists,
+both are `null` and the candidate counts as "never escapes".
 
 `scenery` is the distance-weighted mean of `estimated_forest_class` and
 `estimated_river_class` **over the tagged distance only**, divided by 6 to land
@@ -241,6 +251,13 @@ for BRouter's tagging gaps rather than for being ugly. A profile that does not
 request those tags at all (any stock profile) therefore scores 0, which is
 correct: nothing is known about its scenery. Measured: 99.8% of the reference
 leg is tagged under the tuned profile, 0% under `fastbike`.
+
+`smoothFrac` / `roughFrac` / `unpavedFrac` follow the same rule: each is a
+proportion of **graded distance only** (`smoothM + roughM + unpavedM`), not of
+`totalM`. Ways with no explicit smooth/rough/unpaved surface tag ("unknown")
+are excluded from both numerator and denominator. Without this, the niceroad
+fixture's 25.3% untagged distance dragged the card's "% tarmac" fact down to
+62% for a route the surface panel calls 99% paved, 0% unpaved; with it, 83%.
 
 `urbanish` is true when any of: `lit=yes`, `maxspeed<=30`, `zone:maxspeed<=30`,
 `highway` in {`residential`, `living_street`, `service`}, or `surface` in
@@ -267,13 +284,30 @@ quality signal — the *worse* route had 54% cycleway against the better one's
 ### Scoring
 
 ```
-escape     30 × clamp(1 − escapeM/8000, 0, 1)         escapeM null → 0
-stops      25 × clamp(1 − stopsPerKm/1.0, 0, 1)       traffic lights per km
+escape     15 × clamp(1 − escapeM/8000, 0, 1)                  escapeM null → 0
+stops      25 × 1 / (1 + stopsPerKm/0.15)                       traffic lights per km
 tarmac     20 × clamp(smoothFrac − 0.5×roughFrac − 1.5×unpavedFrac, 0, 1)
-openRoad   15 × openFrac
+openRoad   22 × openFrac
 scenery    10 × scenery
-retrace   −15 × retraceFraction
+retrace   −23 × retraceFraction
 ```
+
+Positive components total 92 (15+25+20+22+10); retrace is a separate penalty,
+not a slice of the same 100. `escape` carries the smallest weight of the
+positive components deliberately: it is a reported fact, not a gate, and can
+favour an arterial blast out of town over a pleasant ride (measured: an
+arterial scores 12.79 escape points against a tuned profile's 6.27), so the
+points it used to carry (30, the largest weight of any component) went to
+`openRoad` and `retrace` instead — the two components the acceptance criteria
+actually measure.
+
+`stops` uses a saturating curve, not a linear clamp: a linear
+`clamp(1 − stopsPerKm/FULL, 0, 1)` scores every candidate above `FULL` as
+exactly zero, so a 17-light and a 26-light ride become indistinguishable on
+the feature's headline metric. `1/(1+stopsPerKm/HALF)` never flattens — it
+always keeps a gradient toward fewer lights, however bad the ride already is.
+`HALF = 0.15` is the point at which a pleasant country ride's 0.05–0.16
+lights/km gives up half its marks.
 
 Distance gate, applied after the Newton retries and before scoring: reject
 candidates more than 15% from target. If that leaves nothing, relax to 25% and
@@ -313,8 +347,8 @@ Bundle `profiles.js` alongside `lib.js` and `app.js`.
 |---|---|
 | Profile upload rejected / BRouter unreachable | Fall back to stock `trekking`, toast the user. Scoring still works; only the `estimated_*` scenery signals go missing, and since that affects every candidate equally the ranking stays valid |
 | Custom profile expired server-side | Existing re-upload-once retry in `routeVia` |
-| A probe bearing won't route (water, no through road) | Corridor dropped. Fewer than 2 usable corridors → fall back to the current sector-based generation |
-| No corridor clears within the probe distance | Continue with the best available; status says "couldn't find open road within 8 km — these rides stay fairly urban" |
+| A probe bearing won't route (water, no through road) | Corridor dropped. If fewer than 2 corridors route at all (almost no bearing works, e.g. mostly surrounded by water), generation fails outright with an explicit message — there is no sector-based fallback generator to hand off to (it was removed when the corridor-based generator replaced it) |
+| No corridor escapes town within the (floored) probe distance | `rankCorridors` falls back to ranking the raw probes by lights/km instead of returning nothing; generation proceeds normally and the status line reads "N rides ready, best first · these stay fairly urban" |
 | Nothing inside the 15% distance gate | Relax to 25%, label the real distance on the card |
 | Overpass landmark lookup fails | Unchanged: cards read "open country" |
 | Slow overall | New ~45 s generation deadline: present whatever has scored, rather than hanging |
@@ -322,7 +356,7 @@ Bundle `profiles.js` alongside `lib.js` and `app.js`.
 
 ## Testing
 
-**Unit** (`node --test tests/`), using real captured BRouter responses trimmed
+**Unit** (`node --test tests/*.test.js`), using real captured BRouter responses trimmed
 to their `messages` arrays in `tests/fixtures/`:
 
 - `analyseRoute(fastbike).lights === 7`; `analyseRoute(tuned).lights === 1`
@@ -346,11 +380,14 @@ From 52.3702, 4.8952 with a 40 km target:
 3. The winning option's **retrace ≤10%**.
 4. At least one of the five crosses the De Ronde Hoep polder
    (52.25–52.30 N, 4.87–4.96 E) — the user's named reference for a nice ride.
-5. Generation completes in under 45 s. Measured on the finished generator:
-   **28.9 s** cold. (An earlier 13.6 s figure came from a pre-fix run and a
-   repeat run measured 9.2 s only because the browser had the identical BRouter
-   URLs cached — neither is a fair baseline. Use 28.9 s, and note ~29 s of that
-   is the Overpass places lookup, which the probes now hide inside.)
+5. Generation completes in under 45 s. Task 12 measured **31.1 s and 35.7 s**
+   cold on the finished generator (an earlier 28.9 s figure came from before
+   the candidate-diversity fix wave added a third shape variant and a second
+   turnaround per corridor, and is stale). An even earlier 13.6 s figure came
+   from a pre-fix run and a repeat run measured 9.2 s only because the browser
+   had the identical BRouter URLs cached — neither of those is a fair
+   baseline either. Most of the elapsed time is the Overpass places lookup,
+   which the probes hide inside via `Promise.all`.
 
 These numbers were revised at integration, with the owner's approval. The
 original targets (≤2 lights, ≥50% open, ≤5 km escape) were derived from the

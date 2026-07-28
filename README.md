@@ -189,7 +189,7 @@ this app.
 No dependencies and nothing to install — Node's built-in runner:
 
 ```bash
-node --test tests/
+node --test tests/*.test.js
 ```
 
 ## Notes & limits

@@ -1,4 +1,4 @@
-// Saved-route reconciliation, GPX output, share links. Run with: node --test tests/
+// Saved-route reconciliation, GPX output, share links. Run with: node --test tests/*.test.js
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {

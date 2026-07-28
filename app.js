@@ -3,7 +3,7 @@
  *
  * This file is the DOM/map/network layer. The pure logic it leans on
  * (geometry, escaping, surface + climb analysis, GPX text, share links) lives
- * in lib.js, which loads first and is covered by `node --test tests/`.
+ * in lib.js, which loads first and is covered by `node --test tests/*.test.js`.
  */
 
 const BROUTER = "https://brouter.de/brouter";
