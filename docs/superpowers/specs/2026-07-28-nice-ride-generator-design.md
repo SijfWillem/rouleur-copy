@@ -346,7 +346,11 @@ From 52.3702, 4.8952 with a 40 km target:
 3. The winning option's **retrace ≤10%**.
 4. At least one of the five crosses the De Ronde Hoep polder
    (52.25–52.30 N, 4.87–4.96 E) — the user's named reference for a nice ride.
-5. Generation completes in under 45 s (measured: 13.6 s).
+5. Generation completes in under 45 s. Measured on the finished generator:
+   **28.9 s** cold. (An earlier 13.6 s figure came from a pre-fix run and a
+   repeat run measured 9.2 s only because the browser had the identical BRouter
+   URLs cached — neither is a fair baseline. Use 28.9 s, and note ~29 s of that
+   is the Overpass places lookup, which the probes now hide inside.)
 
 These numbers were revised at integration, with the owner's approval. The
 original targets (≤2 lights, ≥50% open, ≤5 km escape) were derived from the

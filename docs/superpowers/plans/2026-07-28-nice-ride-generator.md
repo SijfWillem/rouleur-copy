@@ -1847,7 +1847,15 @@ gives 5 lights. These are the honest targets:
    that doubles back on itself is the thing this replaced
 4. **at least one** of the five crosses the De Ronde Hoep polder
    (52.25–52.30 N, 4.87–4.96 E) — the owner's named reference ride
-5. generation completes in **under 45 s** (measured 13.6 s)
+5. generation completes in **under 45 s** (measured 28.9 s cold; ignore the
+   9.2 s repeat, which only reflects the browser caching identical BRouter URLs)
+
+Also fix while calibrating, carried from Task 9's review as a deferred minor:
+`GENERATE_DEADLINE_MS` is only checked inside the per-candidate loop, never
+after the probing+places phase. If that phase alone approaches the deadline on
+a slow connection, the loop breaks on its first iteration and the rider gets
+the same generic "couldn't plot rides here" as a genuinely hopeless start
+point — a timeout masquerading as a routing failure. Give it its own message.
 
 `escapeM` is **reported, not gated**: measurement showed it can favour an
 arterial blast out of town over a pleasant one, so it informs the rider on the
