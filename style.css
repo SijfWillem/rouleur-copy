@@ -159,7 +159,19 @@ html, body {
 .tagline strong { color: #1c130d; font-weight: 700; }
 
 /* ---------- KIT (theme) switcher ---------- */
-.themes { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 2px; margin-top: -4px; }
+.appearance {
+  background: var(--panel); border: var(--border-w) solid var(--border);
+  border-radius: var(--radius); overflow: hidden;
+}
+.appearance summary {
+  display: flex; align-items: center; gap: 10px; padding: 9px 11px; cursor: pointer;
+  color: var(--muted); font-size: 12px; font-weight: 700; list-style: none;
+}
+.appearance summary::-webkit-details-marker { display: none; }
+.appearance summary::after { content: "⌄"; color: var(--accent-2); transition: transform .15s ease; }
+.appearance[open] summary::after { transform: rotate(180deg); }
+.appearance-body { display: flex; flex-direction: column; gap: 10px; padding: 2px 10px 11px; }
+.themes { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 2px; }
 .themes-label { font-size: 11px; font-weight: 700; letter-spacing: 1.2px; color: var(--muted); flex: 0 0 auto; }
 .swatch {
   width: 25px; height: 25px; padding: 0; border-radius: 50%;
@@ -177,7 +189,7 @@ html, body {
 .sw-bora        { background: linear-gradient(120deg, #0a1430 40%, #dd1e36 40% 70%, #ffc906 70%); }
 .sw-roserockets { background: linear-gradient(135deg, #ff5c8a 50%, #ffcc4d 50%); }
 .kit-name {
-  flex-basis: 100%; margin-top: 3px; font-size: 12px; font-weight: 600;
+  margin-left: auto; font-size: 12px; font-weight: 600;
   letter-spacing: .3px; color: var(--accent-2); transition: color .35s ease;
 }
 
@@ -212,6 +224,12 @@ html, body {
   display: flex; align-items: center; gap: 7px;
   padding-bottom: 9px; border-bottom: 2px dashed var(--border);
 }
+.step {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  min-width: 23px; height: 23px; padding: 0 6px; border-radius: 999px;
+  background: var(--accent); color: #241009; font-size: 12px; letter-spacing: 0;
+}
+.step.alt { min-width: 30px; background: var(--go); color: #06231f; text-transform: lowercase; }
 .hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); font-weight: 400; }
 .hint strong { color: var(--cream); font-weight: 600; }
 
@@ -375,7 +393,7 @@ button:disabled:hover { border-color: var(--border); background: var(--panel-2);
 .toast-error { border-left-color: var(--red); }
 .toast-info { border-left-color: var(--go); }
 
-.actions { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px; }
 .actions button { width: 100%; }
 .save:hover { border-color: var(--go); color: var(--go); }
 
@@ -769,6 +787,7 @@ html[data-mode="modern"] .hero {
   background: var(--panel); border: var(--border-w) solid var(--border);
   box-shadow: var(--shadow);
 }
+html[data-mode="modern"] .appearance { box-shadow: none; background: transparent; }
 html[data-mode="modern"] .hero::after { display: none; }
 html[data-mode="modern"] .logo-bike {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -836,8 +855,40 @@ html[data-mode="modern"] .wp-popup button { border-width: 1px; text-transform: n
 /* ---------- Responsive ---------- */
 /* Controls on the left, map on the right. Only stack on genuinely narrow
    screens, where side-by-side would leave no room for the map. */
+
+/* Tablets and small laptops: keep the two-column layout, but stop the fixed
+   sidebar width from squeezing the map down to a sliver. */
+@media (max-width: 1024px) and (min-width: 561px) {
+  #sidebar { width: 320px; flex: 0 0 320px; padding: 14px; gap: 10px; }
+  .elev-overlay { left: 8px; right: 8px; }
+}
+
 @media (max-width: 560px) {
   #app { flex-direction: column; }
   #sidebar { width: 100%; flex: 0 0 auto; max-height: 52vh; border-right: none; border-bottom: 1px solid var(--border); }
   #mapWrap { flex: 1; min-height: 48vh; }
+}
+
+/* Landscape phones: the sidebar would eat the whole viewport height, so give
+   the map the majority of it and let the controls scroll. */
+@media (max-height: 520px) and (orientation: landscape) {
+  #sidebar { max-height: none; }
+}
+
+/* ---------- Reduced motion ----------
+   The decorative animations (spinning wheels, bobbing cyclist, barber-pole
+   slider, crash scene) all stop; only the ones that carry information keep a
+   static end state. */
+@media (prefers-reduced-motion: reduce) {
+  .go.busy .wheel,
+  .ride-bike,
+  .ride-bike.finish,
+  .crash-cyclist,
+  .logo-bike .wheel-spin,
+  .start-marker.bounce,
+  .wp-marker.deleting,
+  .map-edit button.bump,
+  #genDistLabel.bump { animation: none !important; }
+  /* The generate button still needs a visible "working" state without spin. */
+  .go.busy .wheel { display: block; opacity: .7; }
 }

@@ -9,7 +9,7 @@ desktop = shell.SpecialFolders("Desktop")
 Set link = shell.CreateShortcut(fso.BuildPath(desktop, "Rouleur.lnk"))
 link.TargetPath = fso.BuildPath(here, "Rouleur.vbs")
 link.WorkingDirectory = here
-link.IconLocation = fso.BuildPath(fso.BuildPath(here, "app"), "rouleur.ico") & ",0"
+link.IconLocation = fso.BuildPath(here, "rouleur.ico") & ",0"
 link.Description = "Rouleur - retro roadbike route builder"
 link.Save
 

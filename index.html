@@ -36,36 +36,40 @@
         <div class="crest" id="crest" title="Team crest"></div>
       </header>
 
-      <div class="themes" id="themes">
-        <span class="themes-label">KIT</span>
-        <button class="swatch sw-retro" data-theme="retro" title="Rouleur — vintage"></button>
-        <button class="swatch sw-visma" data-theme="visma" title="Visma | Lease a Bike"></button>
-        <button class="swatch sw-uae" data-theme="uae" title="UAE Team Emirates"></button>
-        <button class="swatch sw-ineos" data-theme="ineos" title="INEOS Grenadiers"></button>
-        <button class="swatch sw-quickstep" data-theme="quickstep" title="Soudal Quick-Step"></button>
-        <button class="swatch sw-ef" data-theme="ef" title="EF Education-EasyPost"></button>
-        <button class="swatch sw-bora" data-theme="bora" title="Red Bull – Bora-Hansgrohe"></button>
-        <button class="swatch sw-roserockets" data-theme="roserockets" title="Rose Rockets"></button>
-        <span class="kit-name" id="kitName">Rouleur — vintage</span>
-      </div>
-
-      <div class="mode-switch" id="modeSwitch" role="group" aria-label="Interface style">
-        <button class="mode-btn active" data-mode="retro" title="Vintage look">🏛️ Retro</button>
-        <button class="mode-btn" data-mode="modern" title="Clean modern look">✨ Modern</button>
-      </div>
+      <details class="appearance">
+        <summary><span>Appearance</span><span class="kit-name" id="kitName">Rouleur — vintage</span></summary>
+        <div class="appearance-body">
+          <div class="themes" id="themes" role="group" aria-label="Team kit colours">
+            <span class="themes-label">KIT</span>
+            <button class="swatch sw-retro" data-theme="retro" aria-label="Rouleur — vintage" title="Rouleur — vintage"></button>
+            <button class="swatch sw-visma" data-theme="visma" aria-label="Visma | Lease a Bike" title="Visma | Lease a Bike"></button>
+            <button class="swatch sw-uae" data-theme="uae" aria-label="UAE Team Emirates" title="UAE Team Emirates"></button>
+            <button class="swatch sw-ineos" data-theme="ineos" aria-label="INEOS Grenadiers" title="INEOS Grenadiers"></button>
+            <button class="swatch sw-quickstep" data-theme="quickstep" aria-label="Soudal Quick-Step" title="Soudal Quick-Step"></button>
+            <button class="swatch sw-ef" data-theme="ef" aria-label="EF Education-EasyPost" title="EF Education-EasyPost"></button>
+            <button class="swatch sw-bora" data-theme="bora" aria-label="Red Bull – Bora-Hansgrohe" title="Red Bull – Bora-Hansgrohe"></button>
+            <button class="swatch sw-roserockets" data-theme="roserockets" aria-label="Rose Rockets" title="Rose Rockets"></button>
+          </div>
+          <div class="mode-switch" id="modeSwitch" role="group" aria-label="Interface style">
+            <button class="mode-btn" data-mode="retro" title="Vintage look">🏛️ Retro</button>
+            <button class="mode-btn active" data-mode="modern" title="Clean modern look">✨ Modern</button>
+          </div>
+        </div>
+      </details>
 
       <div class="account-bar" id="accountBar"></div>
 
       <section class="panel search-panel">
+        <div class="panel-head"><span class="step">1</span> Set your start</div>
         <div class="search-row">
-          <input id="search" type="text" placeholder="Jump to a place…" />
-          <button id="searchBtn" title="Search">🔍</button>
+          <input id="search" type="text" placeholder="Jump to a place…" aria-label="Search for a place" />
+          <button id="searchBtn" aria-label="Search" title="Search">🔍</button>
         </div>
         <button id="locateBtn" class="ghost">📍 Center on my location</button>
       </section>
 
       <section class="panel">
-        <div class="panel-head">🚴 Your ride</div>
+        <div class="panel-head"><span class="step">2</span> Build your ride</div>
         <label class="field">
           <span>Route name</span>
           <input id="routeName" type="text" placeholder="Sunday spin" value="My road ride" />
@@ -96,7 +100,7 @@
       </section>
 
       <section class="panel gen-panel">
-        <div class="panel-head">🎲 Surprise me — country rides</div>
+        <div class="panel-head"><span class="step alt">or</span> Generate a country ride</div>
         <p class="hint">Drop the <strong>START</strong> pin where you want to begin (click the map or drag it), set a distance, and I'll plot fast rides out to a <strong>sightseeing spot</strong> in the country and back — skipping the city. Sights you pass are pinned on the map 👁.</p>
 
         <label class="checkbox">
@@ -157,6 +161,11 @@
         </div>
       </section>
 
+      <section class="panel actions">
+        <button id="exportBtn" class="primary" disabled>⬇︎ Export GPX</button>
+        <button id="shareBtn" class="ghost" disabled>🔗 Share route</button>
+      </section>
+
       <section class="panel surface-panel" id="surfacePanel" hidden>
         <div class="elev-header"><span>Road surface</span><span id="surfacePct" class="muted"></span></div>
         <div id="surface" class="surface-bar"></div>
@@ -192,11 +201,6 @@
         <ol id="cueList" class="cue-list"></ol>
       </section>
 
-      <section class="panel actions">
-        <button id="exportBtn" class="primary" disabled>⬇︎ Export GPX</button>
-        <button id="shareBtn" class="ghost" disabled>🔗 Share route</button>
-      </section>
-
       <section class="panel saved-panel">
         <div class="panel-head">🚲 Saved routes <span id="savedCount" class="muted"></span></div>
         <div id="savedList" class="saved-list"></div>
@@ -230,21 +234,21 @@
       <div class="swipe-panel">
         <div class="swipe-header">
           <span>☕ Café &amp; water stops</span>
-          <button id="swipeClose" class="swipe-close" title="Done — keep what you've added">✕</button>
+          <button id="swipeClose" class="swipe-close" aria-label="Done — keep what you've added" title="Done — keep what you've added">✕</button>
         </div>
         <div class="swipe-stack" id="swipeStack"></div>
         <p class="swipe-hint">Drag a card, or use the buttons — swipe right to add, left to skip</p>
         <div class="swipe-actions">
-          <button id="swipeSkip" class="swipe-btn swipe-skip" title="Skip">✕</button>
+          <button id="swipeSkip" class="swipe-btn swipe-skip" aria-label="Skip this stop" title="Skip">✕</button>
           <span class="swipe-progress" id="swipeProgress"></span>
-          <button id="swipeAdd" class="swipe-btn swipe-add" title="Add to route">✓</button>
+          <button id="swipeAdd" class="swipe-btn swipe-add" aria-label="Add this stop to the route" title="Add to route">✓</button>
         </div>
       </div>
     </div>
 
     <div id="errorModal" class="error-modal" hidden>
       <div class="error-panel">
-        <button id="errorClose" class="error-close" title="Close">✕</button>
+        <button id="errorClose" class="error-close" aria-label="Close" title="Close">✕</button>
         <div class="crash-scene">
           <div class="crash-road"></div>
           <div class="crash-cyclist" id="crashCyclist">🚴</div>
@@ -257,7 +261,7 @@
 
     <div id="authModal" class="auth-modal" hidden>
       <div class="auth-panel">
-        <button id="authClose" class="auth-close" title="Close">✕</button>
+        <button id="authClose" class="auth-close" aria-label="Close" title="Close">✕</button>
         <div class="auth-tabs" id="authTabsWrap" role="tablist">
           <button type="button" class="auth-tab active" data-tab="signin">Sign in</button>
           <button type="button" class="auth-tab" data-tab="signup">Sign up</button>
@@ -284,7 +288,11 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <!-- Pure helpers (geometry, escaping, GPX, share links) — also unit-tested
+       via `node --test tests/`. Plain scripts, not modules, so opening this
+       file directly over file:// keeps working. The Supabase SDK is not loaded
+       here: app.js fetches it (pinned + SRI) only if cloud sync is configured. -->
+  <script src="lib.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

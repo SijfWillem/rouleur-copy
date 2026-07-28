@@ -35,7 +35,8 @@ echo "→ Adding app icon…"
 cp "$DIR/icon_src/Rouleur.icns" "$APP/Contents/Resources/Rouleur.icns"
 
 echo "→ Bundling web app…"
-cp "$SRC/index.html" "$SRC/style.css" "$SRC/app.js" "$APP/Contents/Resources/web/"
+# lib.js must come along — app.js depends on the helpers it defines.
+cp "$SRC/index.html" "$SRC/style.css" "$SRC/lib.js" "$SRC/app.js" "$APP/Contents/Resources/web/"
 cp "$DIR/icon_src/icon_1024.png" "$APP/Contents/Resources/web/icon.png"
 
 echo "→ Ad-hoc codesigning…"

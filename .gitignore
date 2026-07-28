@@ -5,3 +5,6 @@ mac/icon_src/icon_1024_v*.png
 mac/icon_src/icon_1024_minimal.png
 Rouleur-windows.zip
 .DS_Store
+
+# Scratch space for subagent-driven plan execution (ledgers, briefs, diffs)
+.superpowers/
