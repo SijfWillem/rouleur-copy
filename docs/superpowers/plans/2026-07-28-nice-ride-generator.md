@@ -26,7 +26,7 @@
 | File | Responsibility |
 |---|---|
 | `profiles.js` *(create)* | BRouter profile sources as string constants: `CYCLELANES_BRF` (moved verbatim from `app.js`), `NICE_ROAD_BRF` (new), `CUSTOM_PROFILES` registry |
-| `lib.js` *(modify)* | New pure functions: `parseWayTags`, `classifyWay`, `analyseRoute`, `retraceFraction`, `scoreRide`, `withinDistanceGate`, `rankCorridors`, `pickSecondExit`, `chooseTurnaround`, `buildCandidateWaypoints`, `migrateProfilePref`, `SCORE_WEIGHTS`, `SHAPE_VARIANTS` |
+| `lib.js` *(modify)* | New pure functions: `parseWayTags`, `classifyWay`, `analyseRoute`, `retraceFraction`, `scoreRide`, `withinDistanceGate`, `rankCorridors`, `chooseTurnaround`, `buildCandidateWaypoints`, `migrateProfilePref`, `SCORE_WEIGHTS`, `SHAPE_VARIANTS`. (`pickSecondExit` was added in Task 7 and removed again at integration — see Task 9.) |
 | `tests/fixtures/capture.mjs` *(create)* | Regenerates the fixtures from live BRouter. Network required, run on demand only |
 | `tests/fixtures/*.json` *(create)* | Committed real BRouter `messages` arrays so tests stay offline and fast |
 | `tests/analysis.test.js` *(create)* | Tests for `classifyWay` / `analyseRoute` / `retraceFraction` / `scoreRide` |
@@ -1858,7 +1858,7 @@ Checked against the spec:
 - **`escapeM` semantics** (contiguous ≥1500 m, no lights, nothing urbanish, `exitPoint` = first coord, null when never escaping) → Task 4 Step 3.
 - **Scenery as a distance-weighted mean of forest+river over 6** → Task 4 Step 3.
 - **Corridor gate `2 × escapeM > 0.5 × targetM`** → Task 7, `MAX_ESCAPE_SHARE`, with a test at 20 km vs 40 km.
-- **Second exit within 1.5× and genuinely different** → Task 7, `pickSecondExit`, plus a test that a 20° alternative is rejected.
+- **Second exit within 1.5× and genuinely different** → Task 7, `pickSecondExit`, plus a test that a 20° alternative is rejected. **Superseded at integration**: with the exit point no longer a waypoint there is no second exit to thread, and the bow alone measures 5% retrace, so the function was deleted in Task 9's fix round along with its three tests.
 - **Two shape variants, lens applied to the exit→turnaround axis** → Task 8.
 - **Turnaround beyond the exit point and within ±42°** → Task 7, `chooseTurnaround`.
 - **Three phases, ~15 routing calls, ≤3 concurrent, 45 s deadline** → Task 9.

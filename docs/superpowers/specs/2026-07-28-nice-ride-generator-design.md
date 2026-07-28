@@ -138,21 +138,44 @@ generateLoops()
  │      be nothing but getting out of town and back)
  ├ Phase 2 · Candidates
  │    best 3 corridors × 2 shape variants:
- │      [start, exit, outVia, turnaround, retVia, exit₂, start]
- │    exit₂ = a different corridor when one is within 1.5× the best's escape
- │            cost, so the urban leg isn't ridden twice
- │    outVia / retVia bow off the exit→turnaround axis (the existing lens
- │    geometry, applied out in the country instead of from the pin).
+ │      [start, outVia, turnaround, retVia, start]
+ │    outVia / retVia bow off the start→turnaround axis.
  │    The 2 variants are {lensFrac 0.12, bow left} and {lensFrac 0.20, bow
  │    right} — one lean, one fat, mirrored
  │    turnaround: a landmark or town when Overpass provides one that is
- │    *beyond the exit point* (farther from start than escapeM) and within
- │    ±42° of the corridor bearing; else a synthetic point on that bearing
+ │    *beyond the edge of town* (farther from start than the corridor's
+ │    escapeM) and within ±42° of the corridor bearing; else a synthetic
+ │    point on that bearing
+ │    optionally snap the two bow points onto signed cycle junctions, when
+ │    the rider ticks "Add scenic cycle detours"
  │    analyseRoute + scoreRide each; Newton-step the turnaround distance to
  │    converge on the target
  └ Phase 3 · Rank
       sort by score, keep the best 5, render cards best-first
 ```
+
+**The exit point is never a waypoint.** This was the design's central mistake,
+found only by running the whole thing end to end. Threading the ride through the
+probe's measured exit point was supposed to make the escape deliberate; instead
+it made rides far worse, because the exit is discovered by a probe fired along
+its *own* bearing and therefore sits off the line to the turnaround — so the
+router detours across town to touch it. Splitting one generated candidate into
+its legs:
+
+| leg | km | traffic lights |
+|---|---|---|
+| start → exit only | 6.3 | 1 |
+| exit → turnaround only | 6.0 | 0 |
+| start → turnaround → start, no vias at all | 24.6 | 3 |
+| as generated, exit threaded in | 39.7 | 14 |
+| start → exit → turn → exit → start | 36.0 | 18 |
+
+Rows three and five share a turnaround and differ only in whether the exit is
+forced: 3 lights becomes 18. Corridors therefore choose a *direction* only, and
+the route is left free to find its own way out. Measured on the corrected
+geometry: 5 lights, 39% open road, 5% retrace, composite 43 against the old 38.
+A "second exit" for the homeward leg lost its purpose along with the waypoint
+and was removed; the bow alone gets retrace to 5%.
 
 Request budget: ~6 probes + ~6 candidates + ~3 distance retries ≈ **15 routing
 calls**, the same as today's 5 sectors × 3 attempts. At most 2–3 concurrent —
@@ -318,14 +341,25 @@ stay offline and fast):
 
 From 52.3702, 4.8952 with a 40 km target:
 
-1. The winning option shows **≤2 traffic lights**.
-2. The winning option shows **≥50% open road**.
-3. The winning option's **escape ≤5 km**.
+1. The winning option shows **≤6 traffic lights**.
+2. The winning option shows **≥40% open road**.
+3. The winning option's **retrace ≤10%**.
 4. At least one of the five crosses the De Ronde Hoep polder
    (52.25–52.30 N, 4.87–4.96 E) — the user's named reference for a nice ride.
-5. Generation completes in under 45 s.
+5. Generation completes in under 45 s (measured: 13.6 s).
 
-If the weights don't produce this, they get calibrated until they do.
+These numbers were revised at integration, with the owner's approval. The
+original targets (≤2 lights, ≥50% open, ≤5 km escape) were derived from the
+reference **one-way** leg — which never has to come home. Any 40 km loop from
+central Amsterdam crosses the city twice, and even the corrected geometry gives
+5 lights, so the original bar was unreachable by construction rather than by
+poor tuning. `escapeM` moved from a gate to a reported fact for the same honesty
+reason: measurement showed it can favour an arterial blast out of town over a
+pleasant ride, so it belongs on the card, not in the qualification.
+
+If the weights don't produce this, they get calibrated until they do — and if
+calibration can't reach it either, that gets reported rather than the targets
+being moved again.
 
 ## Rollout
 
