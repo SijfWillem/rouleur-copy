@@ -116,6 +116,10 @@ Confirmed available in the routing response, at no extra request cost:
 - `NodeTags` — every `highway=traffic_signals`, `highway=crossing`,
   `crossing=traffic_signals`, `traffic_calming`.
 - `NodeCost` — BRouter's own cost for stopping (420 total on one probe leg).
+  Reported for information only, **not** used for scoring: the tuned profile
+  prices a traffic light at 120 where stock profiles use 20, so `nodeCost` is
+  profile-dependent and cannot be compared between profiles. Scoring counts
+  actual lights per km instead.
 
 This is why scoring needs no second data source: the metrics ride along inside
 a response the generator already pays for.
@@ -191,7 +195,7 @@ criteria below.
 | Function | Contract |
 |---|---|
 | `classifyWay(tags)` | `{ urbanish, open, surface: "smooth"\|"rough"\|"unpaved"\|"unknown", forest, river }` from one `WayTags` string |
-| `analyseRoute(messages)` | `{ totalM, lights, crossings, nodeCost, nodeCostPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }` |
+| `analyseRoute(messages)` | `{ totalM, lights, crossings, nodeCost, nodeCostPerKm, stopsPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }` |
 | `retraceFraction(coords)` | share of distance on 60 m grid cells visited more than once |
 | `scoreRide({ analysis, distance, targetM, retrace })` | `{ score, parts }` |
 | `SCORE_WEIGHTS` | the weights below, in one place, tunable |
@@ -207,8 +211,13 @@ first coordinate — a real point on the road, reused as a waypoint. If no such
 stretch exists, both are `null` and the candidate counts as "never escapes".
 
 `scenery` is the distance-weighted mean of `estimated_forest_class` and
-`estimated_river_class` across the route, divided by 6 to land in 0–1. Segments
-missing those tags contribute 0.
+`estimated_river_class` **over the tagged distance only**, divided by 6 to land
+in 0–1. Segments carrying neither tag are excluded from both numerator and
+denominator rather than counted as zero — otherwise a route would be punished
+for BRouter's tagging gaps rather than for being ugly. A profile that does not
+request those tags at all (any stock profile) therefore scores 0, which is
+correct: nothing is known about its scenery. Measured: 99.8% of the reference
+leg is tagged under the tuned profile, 0% under `fastbike`.
 
 `urbanish` is true when any of: `lit=yes`, `maxspeed<=30`, `zone:maxspeed<=30`,
 `highway` in {`residential`, `living_street`, `service`}, or `surface` in
@@ -236,7 +245,7 @@ quality signal — the *worse* route had 54% cycleway against the better one's
 
 ```
 escape     30 × clamp(1 − escapeM/8000, 0, 1)         escapeM null → 0
-stops      25 × clamp(1 − nodeCostPerKm/40, 0, 1)
+stops      25 × clamp(1 − stopsPerKm/1.0, 0, 1)       traffic lights per km
 tarmac     20 × clamp(smoothFrac − 0.5×roughFrac − 1.5×unpavedFrac, 0, 1)
 openRoad   15 × openFrac
 scenery    10 × scenery
