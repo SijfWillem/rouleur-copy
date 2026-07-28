@@ -1403,6 +1403,9 @@ const SIGHT_EMOJI = {
   ruins: "🏚️", fort: "🏰", monastery: "⛪", manor: "🏰", archaeological_site: "🏺",
   city_gate: "🚪", tower: "🗼", peak: "⛰️", waterfall: "💧",
   windmill: "🌀", watermill: "⚙️", lighthouse: "🗼",
+  // fetchTowns' Overpass results carry OSM's `place` tag (town/village/hamlet),
+  // not `kind` — see destKind below.
+  town: "🏘️", village: "🏘️", hamlet: "🏠",
 };
 const sightEmoji = (kind) => SIGHT_EMOJI[kind] || "⭐";
 
@@ -1551,7 +1554,10 @@ async function routeCandidate({ start, corridor, variant, targetM, places, wantM
     // Reported by the route itself, for the card's "x km to open road" fact.
     exitPoint: analysis.exitPoint,
     town: turnaround.name || "open country",
-    destKind: turnaround.kind || "town",
+    // fetchSights results carry `kind`; fetchTowns results carry OSM's
+    // `place` (town/village/hamlet) instead — reading only `kind` here left
+    // every town turnaround falling through to the generic star glyph.
+    destKind: turnaround.place || turnaround.kind || "attraction",
     dest: turnaround,
     gain: elevGainOf(route.coords),
   };

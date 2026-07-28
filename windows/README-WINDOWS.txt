@@ -47,7 +47,8 @@ app does internally, and it avoids all local-file restrictions.
 FILES
 -----
 ..\                           the web app itself (index.html, style.css,
-                              lib.js, app.js, icon.png) — one folder up
+                              lib.js, app.js, profiles.js, icon.png) —
+                              one folder up
 Rouleur.vbs                   launches the app (no console window)
 Create Desktop Shortcut.vbs   one-time: adds a desktop icon
 rouleur.ico                   the icon used for that shortcut

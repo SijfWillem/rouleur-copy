@@ -351,9 +351,15 @@ assign initialcost =
 const NICE_ROAD_BRF = `# *** Nice road ride ***
 # *** Based on BRouter's stock "trekking" profile, tuned for road bikes:
 # *** avoid towns, traffic, noise and traffic lights; prefer signed cycle
-# *** routes, smooth tarmac, and green/waterside roads. Measured against
-# *** fastbike on an Amsterdam -> polder leg: 1 traffic light instead of 7,
-# *** stop-cost 20 instead of 140, 28% open country road instead of 0%.
+# *** routes, smooth tarmac, and green/waterside roads. Measured on the
+# *** committed test fixtures (tests/fixtures/{niceroad,fastbike}.json),
+# *** an Amsterdam -> polder leg, against BRouter's stock "fastbike":
+# *** 1 traffic light instead of 7, 32% open road instead of 18%. Total
+# *** nodeCost (120 vs 140) is NOT a reliable cross-profile comparison —
+# *** each profile prices a traffic light differently (this one prices
+# *** it at 120; see analyseRoute's comment in lib.js) — it is quoted
+# *** here only because it happens to also favour this profile on this
+# *** specific captured pair, not as a general claim.
 
 ---context:global   # following code refers to global config
 
