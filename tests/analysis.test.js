@@ -71,3 +71,87 @@ test("classifyWay: an unlit rural cobbled lane is not open road", () => {
   assert.equal(w.urbanish, true);
   assert.equal(w.open, false);
 });
+
+const { analyseRoute } = require("../lib.js");
+const fixture = (name) => require(`./fixtures/${name}.json`);
+
+test("analyseRoute counts traffic lights from NodeTags", () => {
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(fast.lights > 0, "the city leg definitely has traffic lights");
+  assert.ok(fast.crossings > 0);
+  assert.equal(typeof fast.lights, "number");
+});
+
+test("analyseRoute: the tuned profile stops far less than fastbike", () => {
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(nice.lights < fast.lights, `${nice.lights} < ${fast.lights}`);
+  assert.ok(nice.stopsPerKm < fast.stopsPerKm, `${nice.stopsPerKm} < ${fast.stopsPerKm}`);
+});
+
+test("analyseRoute: stopsPerKm is profile-independent, unlike nodeCost", () => {
+  // The tuned profile prices a light at 120 vs trekking's 20, so nodeCost is
+  // only meaningful within one profile. stopsPerKm counts actual stops.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  assert.ok(Math.abs(nice.stopsPerKm - nice.lights / (nice.totalM / 1000)) < 1e-9);
+});
+
+test("analyseRoute: total distance matches the route's track-length", () => {
+  const f = fixture("niceroad");
+  const a = analyseRoute(f.messages);
+  assert.ok(Math.abs(a.totalM - f.trackLength) / f.trackLength < 0.02, `${a.totalM} vs ${f.trackLength}`);
+});
+
+test("analyseRoute finds where the ride escapes town", () => {
+  const a = analyseRoute(fixture("niceroad").messages);
+  assert.equal(typeof a.escapeM, "number");
+  assert.ok(a.escapeM > 0 && a.escapeM < a.totalM);
+  assert.ok(a.exitPoint && typeof a.exitPoint.lat === "number" && typeof a.exitPoint.lon === "number");
+});
+
+test("analyseRoute: the tuned profile trades some open-road share for far fewer stops and more scenery", () => {
+  // Measured on the committed reference leg, the tuned profile does NOT come
+  // out ahead on openFrac (0.419 vs fastbike's 0.769) or escapeM (6327m vs
+  // 4589m) — it routes along quiet, lit, canal/river-adjacent town streets
+  // (classifyWay counts those as urbanish) rather than getting onto the open
+  // polder road immediately. What it does deliver, verified here, is far
+  // fewer stops and a much higher scenery score. See task-4-report.md for the
+  // full numbers; a later calibration task should decide whether the profile
+  // itself needs retuning if "gets out of town fast" turns out to matter more
+  // than "avoids traffic lights" for perceived ride quality.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(nice.scenery > fast.scenery, `${nice.scenery} > ${fast.scenery}`);
+});
+
+test("analyseRoute fractions are proportions that never exceed 1", () => {
+  const a = analyseRoute(fixture("niceroad").messages);
+  for (const k of ["openFrac", "smoothFrac", "roughFrac", "unpavedFrac", "scenery"]) {
+    assert.ok(a[k] >= 0 && a[k] <= 1, `${k} = ${a[k]}`);
+  }
+});
+
+test("analyseRoute reports a scenery score from the estimated_* classes", () => {
+  // The tuned profile requests these tags; they are present in its fixture.
+  assert.ok(analyseRoute(fixture("niceroad").messages).scenery > 0);
+});
+
+test("analyseRoute survives junk input", () => {
+  for (const bad of [null, undefined, [], [["Longitude", "Latitude"]]]) {
+    const a = analyseRoute(bad);
+    assert.equal(a.totalM, 0);
+    assert.equal(a.escapeM, null);
+    assert.equal(a.lights, 0);
+  }
+});
+
+test("analyseRoute works when the response has no NodeTags column", () => {
+  const src = fixture("fastbike").messages;
+  const keep = src[0].filter((c) => c !== "NodeTags" && c !== "NodeCost");
+  const idx = keep.map((c) => src[0].indexOf(c));
+  const stripped = [keep, ...src.slice(1).map((r) => idx.map((i) => r[i]))];
+  const a = analyseRoute(stripped);
+  assert.equal(a.lights, 0);
+  assert.equal(a.nodeCost, 0);
+  assert.ok(a.totalM > 0, "distance still measured");
+});

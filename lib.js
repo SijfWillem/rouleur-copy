@@ -133,6 +133,102 @@ function classifyWay(tags) {
   return { urbanish, open, surface: grade, forest: classOf("estimated_forest_class"), river: classOf("estimated_river_class") };
 }
 
+// ---------- Route analysis ----------
+// Everything the ride scoring needs, read out of one BRouter response. No extra
+// requests: WayTags carries surface/class/lit/maxspeed and the estimated_*
+// scenery classes, NodeTags carries every traffic light and crossing, and
+// NodeCost is BRouter's own price for stopping.
+const ESCAPE_RUN_M = 1500; // a stretch this long with no lights and nothing urban means you're out
+
+function emptyAnalysis() {
+  return {
+    totalM: 0, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    escapeM: null, exitPoint: null,
+    openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0,
+  };
+}
+
+function analyseRoute(messages) {
+  if (!messages || messages.length < 2) return emptyAnalysis();
+  const header = messages[0];
+  const iDist = header.indexOf("Distance");
+  const iWay = header.indexOf("WayTags");
+  if (iDist < 0 || iWay < 0) return emptyAnalysis();
+  const iLon = header.indexOf("Longitude");
+  const iLat = header.indexOf("Latitude");
+  const iNode = header.indexOf("NodeTags");
+  const iNodeCost = header.indexOf("NodeCost");
+
+  const a = emptyAnalysis();
+  let openM = 0, smoothM = 0, roughM = 0, unpavedM = 0, sceneryM = 0, sceneryWeighted = 0;
+  let runStartM = null, runStartAt = null, runM = 0;
+  let prevLat = null, prevLon = null;
+
+  for (let r = 1; r < messages.length; r++) {
+    const row = messages[r];
+    const d = parseFloat(row[iDist]) || 0;
+    const way = classifyWay(row[iWay]);
+    const nodeTags = iNode >= 0 ? row[iNode] || "" : "";
+    const isLight = nodeTags.indexOf("traffic_signals") >= 0;
+    const lat = iLat >= 0 ? parseFloat(row[iLat]) / 1000000 : null;
+    const lon = iLon >= 0 ? parseFloat(row[iLon]) / 1000000 : null;
+
+    if (isLight) a.lights++;
+    if (nodeTags.indexOf("highway=crossing") >= 0) a.crossings++;
+    if (iNodeCost >= 0) a.nodeCost += parseFloat(row[iNodeCost]) || 0;
+
+    const startedAtM = a.totalM;
+    a.totalM += d;
+    if (way.open) openM += d;
+    if (way.surface === "smooth") smoothM += d;
+    else if (way.surface === "rough") roughM += d;
+    else if (way.surface === "unpaved") unpavedM += d;
+    if (way.forest != null || way.river != null) {
+      sceneryWeighted += (((way.forest || 0) + (way.river || 0)) / 2) * d;
+      sceneryM += d;
+    }
+
+    // Walk outward looking for the first sustained stretch that is neither
+    // urban nor interrupted; its beginning is where the ride escapes town.
+    if (a.escapeM === null) {
+      if (!way.urbanish && !isLight) {
+        if (runStartM === null) {
+          runStartM = startedAtM;
+          runStartAt = prevLat != null ? { lat: prevLat, lon: prevLon } : (lat != null ? { lat, lon } : null);
+          runM = 0;
+        }
+        runM += d;
+        if (runM >= ESCAPE_RUN_M) {
+          a.escapeM = runStartM;
+          a.exitPoint = runStartAt;
+        }
+      } else {
+        runStartM = null;
+        runStartAt = null;
+        runM = 0;
+      }
+    }
+    if (lat != null) { prevLat = lat; prevLon = lon; }
+  }
+
+  const km = a.totalM / 1000;
+  a.nodeCostPerKm = km > 0 ? a.nodeCost / km : 0;
+  // The score uses stopsPerKm, not nodeCost: node costs are set by the active
+  // profile (the tuned one prices a light at 120, trekking at 20), so nodeCost
+  // cannot be compared between profiles. Counted stops can.
+  a.stopsPerKm = km > 0 ? a.lights / km : 0;
+  if (a.totalM > 0) {
+    a.openFrac = openM / a.totalM;
+    a.smoothFrac = smoothM / a.totalM;
+    a.roughFrac = roughM / a.totalM;
+    a.unpavedFrac = unpavedM / a.totalM;
+  }
+  a.scenery = sceneryM > 0 ? sceneryWeighted / sceneryM / 6 : 0;
+  // An escape run that never ended before the route did doesn't count.
+  if (a.escapeM !== null && a.exitPoint === null) a.escapeM = null;
+  return a;
+}
+
 // ---------- Route colouring ----------
 function gradientColor(pct) {
   const a = Math.abs(pct);
@@ -521,6 +617,7 @@ if (typeof module !== "undefined" && module.exports) {
     escapeHTML, escapeAttr,
     filledElevations,
     parseWayTags, classifyWay,
+    analyseRoute,
     gradientColor, buildGradientSegments,
     classifySurface, computeSurface, buildSurfaceSegments,
     orderPointsByProximity, simplifyToWaypoints,
