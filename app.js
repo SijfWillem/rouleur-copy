@@ -2479,6 +2479,7 @@ function savePrefs() {
     mode: document.documentElement.getAttribute("data-mode") || "retro",
     basemap: activeBase,
     routeColorMode,
+    profileMigration: loadPrefs().profileMigration,
   };
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
 }
@@ -2533,9 +2534,21 @@ function setMode(name) {
 }
 
 function applyPrefs() {
-  const p = loadPrefs();
+  const stored = loadPrefs();
+  const p = migrateProfilePref(stored);
+  if (p.profile !== stored.profile || p.profileMigration !== stored.profileMigration) {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch {}
+  }
   if (p.routeName != null) el.routeName.value = p.routeName;
-  if (p.profile) el.profile.value = p.profile;
+  // A stored profile that isn't in the dropdown would leave the select's value
+  // as "", and every route would then be requested with `profile=` — BRouter
+  // answers 404 and the whole app looks broken with nothing explaining why.
+  // Fall back to the default instead.
+  if (p.profile && [...el.profile.options].some((o) => o.value === p.profile)) {
+    el.profile.value = p.profile;
+  } else {
+    el.profile.value = el.profile.options[0].value;
+  }
   if (typeof p.loop === "boolean") el.loop.checked = p.loop;
   if (typeof p.autoOrder === "boolean") el.autoOrder.checked = p.autoOrder;
   if (typeof p.useNetwork === "boolean") el.useNetwork.checked = p.useNetwork;

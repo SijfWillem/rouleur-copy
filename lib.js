@@ -743,6 +743,20 @@ function buildCandidateWaypoints({ start, turnaround, variant }) {
   return [start, outVia, turnaround, retVia, start];
 }
 
+// ---------- Riding-style default migration ----------
+// "Nice road ride" becomes the default riding style — but anyone who has used
+// the app before has the old default (fastbike) saved, and applyPrefs would
+// restore it, so they'd never see the new behaviour and would reasonably
+// conclude it was broken. Move exactly that case across, once, and leave every
+// deliberate choice alone.
+function migrateProfilePref(prefs) {
+  const p = prefs || {};
+  if (p.profileMigration === "niceroad-v1") return { ...p };
+  const next = { ...p, profileMigration: "niceroad-v1" };
+  if (!p.profile || p.profile === "fastbike") next.profile = "niceroad";
+  return next;
+}
+
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -761,5 +775,6 @@ if (typeof module !== "undefined" && module.exports) {
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
     rankCorridors, chooseTurnaround,
     SHAPE_VARIANTS, buildCandidateWaypoints,
+    migrateProfilePref,
   };
 }

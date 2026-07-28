@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { rankCorridors, chooseTurnaround } = require("../lib.js");
 const { buildCandidateWaypoints, SHAPE_VARIANTS, haversine } = require("../lib.js");
+const { migrateProfilePref } = require("../lib.js");
 
 const probe = (bearing, escapeM, lights = 0) => ({ bearing, analysis: { escapeM, lights } });
 
@@ -99,4 +100,34 @@ test("buildCandidateWaypoints keeps the vias out on the way, not back at the pin
     assert.ok(haversine(START.lat, START.lon, via.lat, via.lon) > axis * 0.3,
       "a via that lands next to the start would drag the ride back into town");
   }
+});
+
+// ---------- Profile default migration ----------
+
+test("migrateProfilePref moves users off the old fastbike default", () => {
+  const out = migrateProfilePref({ profile: "fastbike", pace: "28" });
+  assert.equal(out.profile, "niceroad");
+  assert.equal(out.profileMigration, "niceroad-v1");
+  assert.equal(out.pace, "28", "other preferences are untouched");
+});
+
+test("migrateProfilePref leaves a deliberate choice alone", () => {
+  assert.equal(migrateProfilePref({ profile: "gravel" }).profile, "gravel");
+  assert.equal(migrateProfilePref({ profile: "cyclelanes" }).profile, "cyclelanes");
+});
+
+test("migrateProfilePref defaults a first-time visitor to the nice profile", () => {
+  assert.equal(migrateProfilePref({}).profile, "niceroad");
+});
+
+test("migrateProfilePref runs once and then stops interfering", () => {
+  const once = migrateProfilePref({ profile: "fastbike" });
+  const twice = migrateProfilePref({ ...once, profile: "fastbike" });
+  assert.equal(twice.profile, "fastbike", "a later deliberate switch back must stick");
+});
+
+test("migrateProfilePref does not mutate its input", () => {
+  const before = { profile: "fastbike" };
+  migrateProfilePref(before);
+  assert.equal(before.profile, "fastbike");
 });
