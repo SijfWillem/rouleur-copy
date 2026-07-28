@@ -127,7 +127,15 @@ function classifyWay(tags) {
 
   // A cycleway is only "open road" when it isn't an urban sidepath: measurement
   // showed cycleway share alone is worthless, the worse route had 54% of it.
-  const open = !urbanish && (OPEN_CLASS.has(highway) || (PATH_CLASS.has(highway) && grade === "smooth"));
+  // "Open road" needs an explicit rural speed limit, not just a rural-sounding
+  // class: measured on the fixtures, `unclassified` streets inside towns carry
+  // no maxspeed tag, so accepting the class alone scored fastbike's town route
+  // 77% open against the tuned profile's 42% — backwards. Requiring >= 60 km/h
+  // flips it to 18% vs 32%, matching the design measurement.
+  const open = !urbanish && (
+    (OPEN_CLASS.has(highway) && speed !== null && speed >= 60)
+    || (PATH_CLASS.has(highway) && grade === "smooth")
+  );
 
   const classOf = (key) => (t[key] == null ? null : speedOf(t[key]));
   return { urbanish, open, surface: grade, forest: classOf("estimated_forest_class"), river: classOf("estimated_river_class") };

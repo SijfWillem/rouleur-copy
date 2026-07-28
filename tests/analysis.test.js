@@ -72,6 +72,13 @@ test("classifyWay: an unlit rural cobbled lane is not open road", () => {
   assert.equal(w.open, false);
 });
 
+test("classifyWay: an unclassified street with no speed limit is not open road", () => {
+  // Measured: town streets tagged `unclassified` carry no maxspeed, and accepting
+  // the class alone scored a town route 77% open against a country route's 42%.
+  assert.equal(classifyWay("highway=unclassified surface=asphalt").open, false);
+  assert.equal(classifyWay("highway=tertiary surface=asphalt maxspeed=50").open, false);
+});
+
 const { analyseRoute } = require("../lib.js");
 const fixture = (name) => require(`./fixtures/${name}.json`);
 
@@ -109,16 +116,26 @@ test("analyseRoute finds where the ride escapes town", () => {
   assert.ok(a.exitPoint && typeof a.exitPoint.lat === "number" && typeof a.exitPoint.lon === "number");
 });
 
-test("analyseRoute: the tuned profile trades some open-road share for far fewer stops and more scenery", () => {
-  // Measured on the committed reference leg, the tuned profile does NOT come
-  // out ahead on openFrac (0.419 vs fastbike's 0.769) or escapeM (6327m vs
-  // 4589m) — it routes along quiet, lit, canal/river-adjacent town streets
-  // (classifyWay counts those as urbanish) rather than getting onto the open
-  // polder road immediately. What it does deliver, verified here, is far
-  // fewer stops and a much higher scenery score. See task-4-report.md for the
-  // full numbers; a later calibration task should decide whether the profile
-  // itself needs retuning if "gets out of town fast" turns out to matter more
-  // than "avoids traffic lights" for perceived ride quality.
+test("analyseRoute: the tuned profile rides more genuine open road", () => {
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(nice.openFrac > fast.openFrac, `${nice.openFrac} > ${fast.openFrac}`);
+});
+
+test("analyseRoute: escapeM is honest, not flattering — it can favour an arterial route", () => {
+  // Measured: fastbike reaches sustained open country at ~4.6 km by taking an
+  // arterial, while the tuned profile takes ~6.3 km of quiet streets. That is
+  // real, and escapeM must not be fudged to hide it — the arterial pays for it
+  // in the stops component (0.49 stops/km vs 0.066), and the composite score in
+  // Task 6 is what ranks rides. Within one generation run every candidate shares
+  // a profile, so this cross-profile quirk does not affect ranking in the app.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(nice.escapeM > fast.escapeM, "documents the measured reality");
+  assert.ok(nice.stopsPerKm < fast.stopsPerKm / 5, "and what the tuned profile buys instead");
+});
+
+test("analyseRoute: the tuned profile scores far higher on scenery", () => {
   const nice = analyseRoute(fixture("niceroad").messages);
   const fast = analyseRoute(fixture("fastbike").messages);
   assert.ok(nice.scenery > fast.scenery, `${nice.scenery} > ${fast.scenery}`);
