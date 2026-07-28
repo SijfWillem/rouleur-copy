@@ -1479,98 +1479,60 @@ function renderSights(sights) {
 }
 function clearSights() { if (sightLayer) sightLayer.clearLayers(); }
 
-// A ride out to a town and back via two different corridors: the outbound leg
-// bows one way, the return leg the other, so it reads as a lens/teardrop rather
-// than a circle and barely retraces itself. lensFrac sets how fat it is. When
-// networkPoints are given, the via-points snap to scenic cycle junctions.
-function buildTownLoopWaypoints(start, town, lensFrac, networkPoints) {
-  const d = haversine(start.lat, start.lon, town.lat, town.lon);
-  const theta = bearingFrom(start, town);
-  const w = lensFrac * d; // lens half-width
-  const mid = destPoint(start.lat, start.lon, theta, d * 0.5);
-  let outVia = destPoint(mid.lat, mid.lon, theta + 90, w);
-  let retVia = destPoint(mid.lat, mid.lon, theta - 90, w);
-  if (networkPoints && networkPoints.length) {
-    outVia = snapNear(networkPoints, outVia, 0.6 * w + 800) || outVia;
-    retVia = snapNear(networkPoints, retVia, 0.6 * w + 800) || retVia;
-  }
-  return [start, outVia, { lat: town.lat, lon: town.lon }, retVia, start];
-}
+// ---------- Escape probing ----------
+// Ride a short way out along each of six bearings and see where the town
+// actually ends. Cheap: the probe response carries everything we need.
+const PROBE_BEARINGS = 6;
+const PROBE_MAX_M = 8000;
+const GENERATE_DEADLINE_MS = 45000;
 
-function anchorsInSector(list, start, sector, targetM) {
-  return list
-    .map((p) => ({ ...p, d: haversine(start.lat, start.lon, p.lat, p.lon), b: bearingFrom(start, p) }))
-    .filter((p) => {
-      const angDiff = Math.abs(((p.b - sector + 540) % 360) - 180);
-      return angDiff <= 42 && p.d >= targetM * 0.18 && p.d <= targetM * 0.60;
-    })
-    .sort((a, b) => a.d - b.d);
-}
-
-// Plot a ride toward a destination in the given sector, ~targetM total. Prefers a
-// named sightseeing spot as the turnaround (falling back to any sight, then a
-// town). We can't scale a real place's distance, so we hit the target by
-// re-picking which place to ride to: after each routed attempt, nudge the wanted
-// distance by target/actual (Newton step) and choose the place closest to it.
-async function generateDestLoop(start, targetM, sector, sights, towns, networkPoints) {
-  let pool = anchorsInSector(sights.filter((s) => s.name), start, sector, targetM);
-  if (!pool.length) pool = anchorsInSector(sights, start, sector, targetM);
-  if (!pool.length) pool = anchorsInSector(towns.map((t) => ({ ...t, kind: "town" })), start, sector, targetM);
-  if (!pool.length) return null;
-
-  let best = null, bestErr = Infinity;
-  let wantD = targetM * 0.34;
-  const tried = new Set();
-
-  for (let attempt = 0; attempt < 3 && bestErr > 0.10; attempt++) {
-    let dest = null, bd = Infinity;
-    for (const p of pool) {
-      const e = Math.abs(p.d - wantD);
-      if (!tried.has(p) && e < bd) { bd = e; dest = p; }
-    }
-    if (!dest) break;
-    tried.add(dest);
-
-    const lensFrac = 0.12 + Math.random() * 0.10; // gentle, predictable fatness
-    const pts = buildTownLoopWaypoints(start, dest, lensFrac, networkPoints);
-    let route;
-    try { route = await routeVia(pts, el.profile.value); }
-    catch (e) { continue; }
-
-    const err = Math.abs(route.distance - targetM) / targetM;
-    if (err < bestErr) {
-      bestErr = err;
-      best = { ...route, waypoints: pts, town: dest.name || titleCase(dest.kind), destKind: dest.kind || "town", dest };
-    }
-    if (route.distance > 0) {          // steer the wanted distance toward target
-      wantD = Math.max(targetM * 0.18, Math.min(targetM * 0.55, wantD * targetM / route.distance));
-    }
-  }
-  return best;
-}
-
-// Landmark discovery is an enhancement, not a hard dependency. If Overpass is
-// busy (or the area has few tagged places), use a synthetic countryside
-// turnaround and still ask BRouter for a proper road-snapped teardrop loop.
-async function generateOpenCountryLoop(start, targetM, sector, networkPoints) {
-  let destDistance = targetM * 0.32;
-  let best = null, bestErr = Infinity;
-  for (let attempt = 0; attempt < 3 && bestErr > 0.10; attempt++) {
-    const dest = destPoint(start.lat, start.lon, sector, destDistance);
-    const pts = buildTownLoopWaypoints(start, dest, 0.14 + Math.random() * 0.08, networkPoints);
-    try {
-      const route = await routeVia(pts, el.profile.value);
-      const err = Math.abs(route.distance - targetM) / targetM;
-      if (err < bestErr) {
-        bestErr = err;
-        best = { ...route, waypoints: pts, town: "Open country", destKind: "attraction", dest };
+async function probeEscapeCorridors(start, targetM) {
+  const reach = Math.min(PROBE_MAX_M, targetM * 0.25);
+  const bearings = Array.from({ length: PROBE_BEARINGS }, (_, i) => (i * 360) / PROBE_BEARINGS);
+  const probes = [];
+  // Two at a time: BRouter is a free public service.
+  for (let i = 0; i < bearings.length; i += 2) {
+    const batch = bearings.slice(i, i + 2).map(async (bearing) => {
+      const to = destPoint(start.lat, start.lon, bearing, reach);
+      try {
+        const route = await routeVia([start, to], el.profile.value);
+        return { bearing, analysis: analyseRoute(route.messages) };
+      } catch (e) {
+        return null; // water, no through road — that bearing is simply out
       }
-      if (route.distance > 0) destDistance *= targetM / route.distance;
-    } catch (_) {
-      destDistance *= 0.88;
-    }
+    });
+    probes.push(...(await Promise.all(batch)));
   }
-  return best;
+  return rankCorridors(probes.filter(Boolean), targetM);
+}
+
+// Route one candidate and measure it. Returns null if it won't route.
+async function routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM }) {
+  const escapeM = corridor.analysis.escapeM;
+  const exitPoint = corridor.analysis.exitPoint;
+  const turnaround = chooseTurnaround({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM })
+    || { ...destPoint(start.lat, start.lon, corridor.bearing, wantM), name: null, kind: "attraction" };
+  const waypoints = buildCandidateWaypoints({
+    start, exitPoint, turnaround,
+    exitPoint2: secondExit ? secondExit.analysis.exitPoint : null,
+    variant,
+  });
+  let route;
+  try { route = await routeVia(waypoints, el.profile.value); }
+  catch (e) { return null; }
+
+  const analysis = analyseRoute(route.messages);
+  const retrace = retraceFraction(route.coords);
+  const { score, parts } = scoreRide({ analysis, retrace });
+  return {
+    ...route, waypoints, analysis, retrace, score, parts,
+    bearing: corridor.bearing,
+    exitPoint,
+    town: turnaround.name || "open country",
+    destKind: turnaround.kind || "town",
+    dest: turnaround,
+    gain: elevGainOf(route.coords),
+  };
 }
 
 async function generateLoops() {
@@ -1579,8 +1541,7 @@ async function generateLoops() {
 
   const targetM = km * 1000;
   const start = startPoint();
-  const N = 5;
-  const bearingOffset = Math.random() * 360;
+  const deadline = Date.now() + GENERATE_DEADLINE_MS;
 
   genOptions = [];
   el.genResults.innerHTML = "";
@@ -1588,73 +1549,77 @@ async function generateLoops() {
   el.genBtn.disabled = true;
   el.genBtn.classList.add("busy");
   bounceStart();
-  startGenLoadingAnim(start); // draw random "trial" routes while we work
-
+  startGenLoadingAnim(start);
   const finish = () => { el.genBtn.disabled = false; el.genBtn.classList.remove("busy"); stopGenLoadingAnim(); };
 
-  // Find sightseeing spots to ride out to. Only fall back to a towns lookup when
-  // sights are sparse — keeps it to a single Overpass query in the common case
-  // (two at once trips Overpass's concurrent-request limit).
-  setGen("Finding sights to ride to…");
-  let sights = [], sightsFailed = false;
-  try { sights = await fetchSights(start, targetM * 0.6); } catch (e) { sightsFailed = true; }
-  let towns = [], townsFailed = false;
-  if (sights.length < 10) {
-    setGen("Finding places to ride to…");
-    try { towns = await fetchTowns(start, targetM * 0.6); } catch (e) { townsFailed = true; }
+  // 1. Which way is out of town?
+  setGen(`Probing ${PROBE_BEARINGS} ways out of town…`);
+  const corridors = await probeEscapeCorridors(start, targetM);
+  if (corridors.length < 2) {
+    finish();
+    setGen("Couldn't find a clear way out of town from here — try moving the START pin, or a longer distance.", true);
+    toast("No good way out of town from this spot", "error");
+    return;
   }
-  if (!sights.length && !towns.length) {
-    if (sightsFailed || townsFailed) {
-      setGen("Places service is busy — plotting open-country rides instead…");
-      toast("Landmarks are unavailable, but route generation can continue", "info");
-    } else {
-      setGen("No nearby landmarks found — plotting open-country rides instead…");
-    }
+  const secondExit = pickSecondExit(corridors);
+
+  // 2. Places worth riding to (optional — the ride works without them).
+  setGen("Finding places to ride to…");
+  let places = [];
+  try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
+  if (places.length < 10) {
+    try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
   }
 
-  // Optional scenic via-snapping to the cycle network.
-  let networkPoints = null;
-  if (el.useNetwork.checked) {
-    try {
-      const np = await fetchCycleNetwork(start, targetM * 0.5);
-      if (np.length >= 6) networkPoints = np;
-    } catch (e) { /* scenic snapping is best-effort */ }
+  // 3. Candidates: the best corridors, two shapes each.
+  const plan = [];
+  for (const corridor of corridors.slice(0, 3)) {
+    for (const variant of SHAPE_VARIANTS) plan.push({ corridor, variant });
   }
 
-  const used = new Set();
-  let idx = 0, tries = 0;
-  while (genOptions.length < N && tries < N + 8) {
-    setGen(`Plotting ride ${genOptions.length + 1} of ${N}…`);
-    const sector = (bearingOffset + idx * (360 / N)) % 360;
-    idx++; tries++;
-    const availSights = sights.filter((s) => !used.has(s.name + s.lat));
-    let opt = await generateDestLoop(start, targetM, sector, availSights, towns, networkPoints);
-    if (!opt) opt = await generateOpenCountryLoop(start, targetM, sector, networkPoints);
-    if (opt && opt.coords.length > 1) {
-      used.add((opt.dest.name || "open") + opt.dest.lat);
-      opt.bearing = sector;
-      opt.gain = elevGainOf(opt.coords);
-      opt.network = !!networkPoints;
-      // Named sights within 200 m of the route — the ones you actually pass —
-      // ranked by how eye-catching they are and capped so the map stays legible.
-      opt.sights = sightsAlong(opt.coords, sights, 200)
-        .filter((s) => s.name)
-        .sort((a, b) => sightWeight(b.kind) - sightWeight(a.kind))
-        .slice(0, 24);
-      genOptions.push(opt);
-      renderOptionCard(opt, genOptions.length - 1);
+  const scored = [];
+  for (let i = 0; i < plan.length; i++) {
+    if (Date.now() > deadline) { setGen("Taking too long — showing what's ready."); break; }
+    setGen(`Plotting ride ${i + 1} of ${plan.length}…`);
+    const { corridor, variant } = plan[i];
+    // Aim the turnaround so the loop lands on target, then correct once.
+    let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.34);
+    let candidate = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+    if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
+      wantM = Math.max(corridor.analysis.escapeM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
+      const retry = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+      if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
+    if (candidate) scored.push(candidate);
   }
+
+  // 4. Gate on distance, rank on quality, keep the best five.
+  let keep = scored.filter((c) => withinDistanceGate(c.distance, targetM));
+  let relaxed = false;
+  if (!keep.length) { keep = scored.filter((c) => withinDistanceGate(c.distance, targetM, 0.25)); relaxed = true; }
+  keep.sort((a, b) => b.score - a.score);
+  genOptions = keep.slice(0, 5);
+
+  genOptions.forEach((opt, i) => {
+    opt.sights = sightsAlong(opt.coords, places, 200)
+      .filter((s) => s.name)
+      .sort((a, b) => sightWeight(b.kind) - sightWeight(a.kind))
+      .slice(0, 24);
+    renderOptionCard(opt, i);
+  });
 
   finish();
   if (!genOptions.length) {
     setGen("Couldn't plot rides here — try another spot or distance.", true);
     toast("No rides found here — try another spot or distance", "error");
-  } else {
-    const seen = new Set(genOptions.flatMap((o) => o.sights.map((s) => s.name + s.lat)));
-    setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready · click one to load it.`);
-    toast(`${genOptions.length} rides past ${seen.size} sights ready`, "success");
+    return;
   }
+  const best = genOptions[0];
+  const escapeKm = best.analysis.escapeM == null ? null : (best.analysis.escapeM / 1000).toFixed(1);
+  setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready, best first`
+    + (escapeKm ? ` · open road after ${escapeKm} km` : " · these stay fairly urban")
+    + (relaxed ? " · distances are off target here" : ""));
+  toast(`Best ride: ${(best.distance / 1000).toFixed(1)} km, ${best.analysis.lights} traffic light${best.analysis.lights === 1 ? "" : "s"}`, "success");
 }
 
 // Small normalized SVG sketch of a route's shape for the option card.
