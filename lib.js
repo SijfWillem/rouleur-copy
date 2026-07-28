@@ -618,6 +618,29 @@ function decodeRouteHash(hash) {
   } catch (e) { return null; }
 }
 
+// ---------- Ride quality metrics ----------
+// How much of a ride is covered twice. Two passes on purpose: counting cells
+// first means a there-and-back scores ~1.0 ("all of it is retraced") rather
+// than 0.5 ("half the distance was the second pass").
+function retraceFraction(coords, cellM = 60) {
+  if (!coords || coords.length < 2) return 0;
+  const degLat = cellM / 111320;
+  const degLon = cellM / Math.max(1, 111320 * Math.abs(Math.cos(coords[0][1] * DEG)));
+  const key = (c) => `${Math.round(c[1] / degLat)}:${Math.round(c[0] / degLon)}`;
+
+  const counts = new Map();
+  for (const c of coords) counts.set(key(c), (counts.get(key(c)) || 0) + 1);
+
+  let total = 0, repeated = 0;
+  for (let i = 1; i < coords.length; i++) {
+    const a = coords[i - 1], b = coords[i];
+    const d = haversine(a[1], a[0], b[1], b[0]);
+    total += d;
+    if ((counts.get(key(b)) || 0) > 1) repeated += d;
+  }
+  return total > 0 ? Math.min(1, repeated / total) : 0;
+}
+
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -632,5 +655,6 @@ if (typeof module !== "undefined" && module.exports) {
     computeCues, CLIMB_CATS, computeClimbs,
     reconcileSavedRoutes, unsyncedRoutes,
     buildGPXDocument, encodeRoutePayload, decodeRouteHash,
+    retraceFraction,
   };
 }

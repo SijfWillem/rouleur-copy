@@ -232,3 +232,34 @@ test("analyseRoute works when the response has no NodeTags column", () => {
   assert.equal(a.nodeCost, 0);
   assert.ok(a.totalM > 0, "distance still measured");
 });
+
+const { retraceFraction } = require("../lib.js");
+
+test("retraceFraction is ~1 for a there-and-back", () => {
+  // Every metre of road is ridden twice.
+  const out = Array.from({ length: 60 }, (_, i) => [4, 52 + i * 0.0005]);
+  const there = out.concat(out.slice().reverse());
+  assert.ok(retraceFraction(there) > 0.9, retraceFraction(there));
+});
+
+test("retraceFraction is ~0 for a clean loop", () => {
+  const ring = Array.from({ length: 80 }, (_, i) => {
+    const a = (i / 80) * 2 * Math.PI;
+    return [4 + 0.02 * Math.cos(a), 52 + 0.02 * Math.sin(a)];
+  });
+  assert.ok(retraceFraction(ring) < 0.1, retraceFraction(ring));
+});
+
+test("retraceFraction on a real out-and-back fixture is high", () => {
+  assert.ok(retraceFraction(require("./fixtures/outandback.json").coords) > 0.7);
+});
+
+test("retraceFraction on a real one-way route is low", () => {
+  assert.ok(retraceFraction(require("./fixtures/niceroad.json").coords) < 0.75);
+});
+
+test("retraceFraction handles degenerate input", () => {
+  assert.equal(retraceFraction([]), 0);
+  assert.equal(retraceFraction([[4, 52]]), 0);
+  assert.equal(retraceFraction(null), 0);
+});
