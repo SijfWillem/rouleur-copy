@@ -1273,6 +1273,7 @@ test("buildCandidateWaypoints keeps the vias out on the way, not back at the pin
       "a via that lands next to the start would drag the ride back into town");
   }
 });
+```
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
