@@ -1,0 +1,288 @@
+# Nice ride generator — design
+
+**Date:** 2026-07-28
+**Status:** approved, ready for implementation planning
+
+## Problem
+
+Rouleur's headline feature is "drop a pin, get nice road-bike rides". It doesn't
+deliver that. Generated rides leave the pin along whatever BRouter thinks is
+fastest, which in a city means arterials and traffic lights, and they wander
+through suburbs before finding open road.
+
+The root cause is the objective function. `generateDestLoop` scores candidates
+on **distance error alone**:
+
+```js
+const err = Math.abs(route.distance - targetM) / targetM;
+if (err < bestErr) { bestErr = err; best = {...} }
+```
+
+Nothing in the generator knows about traffic lights, road surface, or whether
+the ride has left the built-up area. Destinations are chosen by distance band
+and compass sector only; via-points are placed geometrically at ±90° off the
+midpoint. A landmark 8 km away in a neighbouring suburb is treated exactly like
+one 8 km out in the polders.
+
+## Goals
+
+1. Rides get out of the built-up area quickly and deliberately, and the ride
+   card says how far that took.
+2. Minimal stop-start riding: few traffic lights, crossings and give-ways
+   anywhere on the ride.
+3. Smooth tarmac. Brick, sett and gravel are actively avoided — road-bike tyres.
+4. Prefer green and waterside roads where the router can tell.
+5. The five presented options are the five *best* rides, ranked, in any
+   direction.
+
+## Non-goals
+
+- No external route services. No API keys, no accounts, no scraping. BRouter
+  and OpenStreetMap only. (Checked: no keyless "nice routes near this pin" API
+  exists. cycle.travel, The Ride Atlas and BikeGPX are websites with GPX
+  downloads; OpenRouteService needs a key; Strava/Komoot/RideWithGPS need OAuth
+  and restrict redistribution.)
+- Not building a nice-road segment graph and stitching loops from it. Higher
+  ceiling, much bigger build — revisit only if scoring proves insufficient.
+- No hill-seeking. The reference riding area is flat; not asked for.
+- Signed cycle networks (knooppunten / LF routes) are not used as a backbone.
+  They route through towns and onto shared brick paths, which is the opposite
+  of fast road riding. The existing "scenic cycle detours" opt-in is unchanged.
+
+## Evidence
+
+Measured before designing — Amsterdam centre (4.8952, 52.3702) to the polders
+(4.9300, 52.2700), identical endpoints, three profiles:
+
+| profile | km | min | lights | crossings | nodeCost | open 60/80 road | asphalt |
+|---|---|---|---|---|---|---|---|
+| `fastbike` (current generator default) | 14.9 | 42 | 7 | 38 | 140 | 0% | 62% |
+| `fastbike-lowtraffic` ("Quiet country roads") | 14.1 | 40 | 19 | 37 | 380 | 0% | 54% |
+| trekking + `consider_town/traffic/forest/river` | 15.9 | 44 | **1** | **11** | **20** | **28%** | 55% |
+
+One extra kilometre and two minutes buys one traffic light instead of seven,
+a third of the crossings, and 28% of the ride on open country road instead of
+none. Note that the profile currently labelled "Quiet country roads" is the
+*worst* option for stop-start riding.
+
+Two assumptions were tested and **disproven**:
+
+- **`estimated_town_class` is unusable here.** BRouter suppresses it on roads
+  tagged with `estimated_river_class`/`estimated_forest_class`. Every central
+  Amsterdam street carries `estimated_river_class=6` (canals), so town class is
+  absent from the response. The reliable "still in town" signature is instead
+  `lit=yes`, `maxspeed<=30`, `zone:maxspeed<=30`, `highway=residential|living_street|service`,
+  and `surface=paving_stones|sett|cobblestone`.
+- **"Urban fraction" is a bad quality signal.** The *better* route scored
+  higher on it (39% vs 14%), because avoiding arterials means using quiet
+  residential lanes. Only a time-ordered escape measure and open-road share
+  capture the intent, so urban fraction is deliberately not scored.
+
+Confirmed available in the routing response, at no extra request cost:
+
+- `WayTags` — `highway`, `surface`, `smoothness`, `maxspeed`, `lit`, and (with
+  `processUnusedTags` plus a `dummyUsage` reference) `estimated_forest_class`,
+  `estimated_river_class`, `estimated_noise_class`, `estimated_traffic_class`.
+- `NodeTags` — every `highway=traffic_signals`, `highway=crossing`,
+  `crossing=traffic_signals`, `traffic_calming`.
+- `NodeCost` — BRouter's own cost for stopping (420 total on one probe leg).
+
+This is why scoring needs no second data source: the metrics ride along inside
+a response the generator already pays for.
+
+## Architecture
+
+```
+generateLoops()
+ ├ Phase 1 · Escape probes
+ │    6 bearings, every 60°, each a single route:
+ │      start → destPoint(bearing, min(8 km, 0.25 × target))
+ │    analyseRoute() on each → escapeM + exitPoint
+ │    ⇒ corridors ranked by escape cost; corridors that never clear are marked
+ │    corridors whose escape is too expensive for the target are dropped:
+ │      reject when 2 × escapeM > 0.5 × targetM (otherwise a 20 km ride would
+ │      be nothing but getting out of town and back)
+ ├ Phase 2 · Candidates
+ │    best 3 corridors × 2 shape variants:
+ │      [start, exit, outVia, turnaround, retVia, exit₂, start]
+ │    exit₂ = a different corridor when one is within 1.5× the best's escape
+ │            cost, so the urban leg isn't ridden twice
+ │    outVia / retVia bow off the exit→turnaround axis (the existing lens
+ │    geometry, applied out in the country instead of from the pin).
+ │    The 2 variants are {lensFrac 0.12, bow left} and {lensFrac 0.20, bow
+ │    right} — one lean, one fat, mirrored
+ │    turnaround: a landmark or town when Overpass provides one that is
+ │    *beyond the exit point* (farther from start than escapeM) and within
+ │    ±42° of the corridor bearing; else a synthetic point on that bearing
+ │    analyseRoute + scoreRide each; Newton-step the turnaround distance to
+ │    converge on the target
+ └ Phase 3 · Rank
+      sort by score, keep the best 5, render cards best-first
+```
+
+Request budget: ~6 probes + ~6 candidates + ~3 distance retries ≈ **15 routing
+calls**, the same as today's 5 sectors × 3 attempts. At most 2–3 concurrent —
+BRouter is a free public service. Overpass is still called once for landmark
+names: cached, non-blocking, degrading to "open country" as it does today.
+
+## Components
+
+### `profiles.js` (new)
+
+Plain script holding BRouter profile sources as string constants:
+`CYCLELANES_BRF` (moved verbatim out of `app.js`) and `NICE_ROAD_BRF` (new).
+Rationale: `app.js` currently embeds 330 lines of a foreign language; a second
+profile would make it 660. It stays a string constant rather than a `.brf` file
+because `fetch()` is blocked on `file://` origins and opening `index.html`
+directly is a supported way to run this app.
+
+`NICE_ROAD_BRF`, derived from BRouter's `trekking` base:
+
+- `consider_town`, `consider_traffic`, `consider_noise` → true
+- `consider_forest`, `consider_river` → true
+- `stick_to_cycleroutes` → false
+- `processUnusedTags` → true, plus `dummyUsage` assignments referencing
+  `estimated_forest_class`, `estimated_river_class`, `estimated_noise_class`,
+  `estimated_traffic_class` so they are reported in `WayTags`
+- surface: heavy cost on unpaved/gravel/sand/ground; real cost on
+  `paving_stones`/`sett`/`cobblestone`; preference for `asphalt` and
+  `smoothness=good|excellent`
+- node context: `highway=traffic_signals` initial cost raised from 20 to ~120 —
+  expensive but not forbidden, so a light is still crossed when unavoidable
+- way costs: prefer `unclassified`/`tertiary`; mild penalty on `residential`
+  and on `primary`/`trunk`
+
+Starting values, calibrated during implementation against the acceptance
+criteria below.
+
+### `lib.js` additions (pure, unit-tested)
+
+| Function | Contract |
+|---|---|
+| `classifyWay(tags)` | `{ urbanish, open, surface: "smooth"\|"rough"\|"unpaved"\|"unknown", forest, river }` from one `WayTags` string |
+| `analyseRoute(messages)` | `{ totalM, lights, crossings, nodeCost, nodeCostPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }` |
+| `retraceFraction(coords)` | share of distance on 60 m grid cells visited more than once |
+| `scoreRide({ analysis, distance, targetM, retrace })` | `{ score, parts }` |
+| `SCORE_WEIGHTS` | the weights below, in one place, tunable |
+
+All distances are **metres**, matching the rest of the codebase (`state.distance`,
+`haversine`); only display converts to km. `nodeCostPerKm` is
+`nodeCost / (totalM / 1000)`.
+
+`escapeM` is the cumulative distance, walking the route from its start, at the
+beginning of the first **contiguous ≥1500 m** stretch containing no
+traffic-light node and no `urbanish` segment. `exitPoint` is that stretch's
+first coordinate — a real point on the road, reused as a waypoint. If no such
+stretch exists, both are `null` and the candidate counts as "never escapes".
+
+`scenery` is the distance-weighted mean of `estimated_forest_class` and
+`estimated_river_class` across the route, divided by 6 to land in 0–1. Segments
+missing those tags contribute 0.
+
+`urbanish` is true when any of: `lit=yes`, `maxspeed<=30`, `zone:maxspeed<=30`,
+`highway` in {`residential`, `living_street`, `service`}, or `surface` in
+{`paving_stones`, `sett`, `cobblestone`}.
+
+`open` is true when not `urbanish` and `highway` in {`unclassified`,
+`tertiary`, `secondary`} — `primary` and `trunk` are excluded as busy.
+
+### Scoring
+
+```
+escape     30 × clamp(1 − escapeM/8000, 0, 1)         escapeM null → 0
+stops      25 × clamp(1 − nodeCostPerKm/40, 0, 1)
+tarmac     20 × clamp(smoothFrac − 0.5×roughFrac − 1.5×unpavedFrac, 0, 1)
+openRoad   15 × openFrac
+scenery    10 × scenery
+retrace   −15 × retraceFraction
+```
+
+Distance gate, applied after the Newton retries and before scoring: reject
+candidates more than 15% from target. If that leaves nothing, relax to 25% and
+label the actual distance on the card.
+
+### `app.js` changes
+
+- `resolveProfileParam` generalised: the single `cycleLanesProfileId` cache
+  becomes a map keyed by profile name, over a `CUSTOM_PROFILES` registry
+  (`{ cyclelanes: CYCLELANES_BRF, niceroad: NICE_ROAD_BRF }`). The existing
+  re-upload-once-on-expiry retry in `routeVia` applies to both.
+- Generator section replaced: `probeEscapeCorridors()`,
+  `buildCandidateWaypoints()`, rewritten `generateLoops()`. The old
+  `generateDestLoop` / `generateOpenCountryLoop` distance-only search is
+  removed; `buildTownLoopWaypoints`' lens geometry is reused for the
+  out-in-the-country vias.
+- `renderOptionCard` gains the facts line: `🚦 1 · 2.4 km to open road · 96% tarmac`,
+  best-first ordering, badge on the top card.
+- Hover preview draws the escape leg (start → exitPoint) in a distinct colour,
+  so the urban part is visible before committing.
+- Progress text reflects the phases: "Probing 6 ways out of town…",
+  "Plotting ride 3 of 6…".
+
+### `index.html` / `style.css`
+
+New riding-style option **"Nice road ride 🌿"**, made the default, so manually
+drawn routes benefit too. `profiles.js` script tag before `lib.js`. Card-facts
+and escape-leg styling.
+
+### `mac/build.sh`
+
+Bundle `profiles.js` alongside `lib.js` and `app.js`.
+
+## Error handling
+
+| Failure | Behaviour |
+|---|---|
+| Profile upload rejected / BRouter unreachable | Fall back to stock `trekking`, toast the user. Scoring still works; only the `estimated_*` scenery signals go missing, and since that affects every candidate equally the ranking stays valid |
+| Custom profile expired server-side | Existing re-upload-once retry in `routeVia` |
+| A probe bearing won't route (water, no through road) | Corridor dropped. Fewer than 2 usable corridors → fall back to the current sector-based generation |
+| No corridor clears within the probe distance | Continue with the best available; status says "couldn't find open road within 8 km — these rides stay fairly urban" |
+| Nothing inside the 15% distance gate | Relax to 25%, label the real distance on the card |
+| Overpass landmark lookup fails | Unchanged: cards read "open country" |
+| Slow overall | New ~45 s generation deadline: present whatever has scored, rather than hanging |
+| No candidate at all | Existing "Couldn't plot rides here" message |
+
+## Testing
+
+**Unit** (`node --test tests/`), using real captured BRouter responses trimmed
+to their `messages` arrays in `tests/fixtures/`:
+
+- `analyseRoute(fastbike).lights === 7`; `analyseRoute(tuned).lights === 1`
+- `analyseRoute(tuned).escapeM` is a number; `openFrac` ≈ 0.28
+- `scoreRide(tuned) > scoreRide(fastbike) > scoreRide(lowtraffic)`
+- `retraceFraction`: ≈1.0 on an out-and-back, ≈0 on a clean loop
+- `classifyWay`: brick street → `urbanish` + `rough`; 60 km/h unclassified
+  asphalt → `open` + `smooth`; empty tags → all false/unknown
+- Edge cases: empty `messages`, response with no `NodeTags` values, response
+  without the `estimated_*` columns (scenery → 0, no crash)
+
+**Acceptance** (live network, verified in the browser after implementation, and
+reported back with the actual numbers — not part of `node --test`, which must
+stay offline and fast):
+
+From 52.3702, 4.8952 with a 40 km target:
+
+1. The winning option shows **≤2 traffic lights**.
+2. The winning option shows **≥50% open road**.
+3. The winning option's **escape ≤5 km**.
+4. At least one of the five crosses the De Ronde Hoep polder
+   (52.25–52.30 N, 4.87–4.96 E) — the user's named reference for a nice ride.
+5. Generation completes in under 45 s.
+
+If the weights don't produce this, they get calibrated until they do.
+
+## Rollout
+
+Making `niceroad` the dropdown default is not enough on its own: `applyPrefs`
+restores the stored `profile`, so anyone who has used the app before has
+`fastbike` saved and would never see the new default — they'd conclude the
+feature didn't work.
+
+So: a **one-time preference migration**. If `prefs.profileMigration !== "niceroad-v1"`
+and the stored profile is exactly `fastbike` (the previous default, i.e. almost
+certainly never a deliberate choice), switch it to `niceroad` and record the
+migration flag. Any other stored profile is a real decision and is left alone.
+
+Saved routes keep their own stored profile and are unaffected. Share links
+carry the profile name; a link created with `niceroad` re-uploads the profile
+on the recipient's side through the existing custom-profile mechanism.
