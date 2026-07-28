@@ -255,11 +255,29 @@ test("retraceFraction on a real out-and-back fixture is high", () => {
 });
 
 test("retraceFraction on a real one-way route is low", () => {
-  assert.ok(retraceFraction(require("./fixtures/niceroad.json").coords) < 0.75);
+  assert.ok(retraceFraction(require("./fixtures/niceroad.json").coords) < 0.25);
 });
 
 test("retraceFraction handles degenerate input", () => {
   assert.equal(retraceFraction([]), 0);
   assert.equal(retraceFraction([[4, 52]]), 0);
   assert.equal(retraceFraction(null), 0);
+});
+
+test("retraceFraction is ~0 for a densely-sampled straight line", () => {
+  // The test that matters most. BRouter samples roughly every 18 m, so with 60 m
+  // cells most consecutive points share a cell. Counting those as revisits scored
+  // this exact input 1.000 — ordinary travel read as riding the same road twice.
+  const straight = Array.from({ length: 400 }, (_, i) => [4, 52 + i * 0.0002]); // ~22 m apart
+  assert.ok(retraceFraction(straight) < 0.05, `got ${retraceFraction(straight)}`);
+});
+
+test("retraceFraction barely changes when the same shape is sampled more densely", () => {
+  // A measure of the road ridden must not depend on how finely the router
+  // happened to report it.
+  const ring = (n) => Array.from({ length: n }, (_, i) => {
+    const a = (i / n) * 2 * Math.PI;
+    return [4 + 0.02 * Math.cos(a), 52 + 0.02 * Math.sin(a)];
+  });
+  assert.ok(Math.abs(retraceFraction(ring(80)) - retraceFraction(ring(800))) < 0.1);
 });

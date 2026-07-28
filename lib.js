@@ -622,14 +622,27 @@ function decodeRouteHash(hash) {
 // How much of a ride is covered twice. Two passes on purpose: counting cells
 // first means a there-and-back scores ~1.0 ("all of it is retraced") rather
 // than 0.5 ("half the distance was the second pass").
+//
+// The run-collapsing step is essential, not a nicety. BRouter returns points
+// roughly every 18 m, so with 60 m cells about 92% of consecutive points land
+// in the SAME cell — and counting those as revisits scored a perfectly straight
+// line as 1.000 retraced, and a one-way route as 0.750. Collapsing consecutive
+// same-cell entries first means only a genuine later return to a cell counts:
+// straight line 0.000, one-way route 0.006, there-and-back 0.986.
 function retraceFraction(coords, cellM = 60) {
   if (!coords || coords.length < 2) return 0;
   const degLat = cellM / 111320;
   const degLon = cellM / Math.max(1, 111320 * Math.abs(Math.cos(coords[0][1] * DEG)));
   const key = (c) => `${Math.round(c[1] / degLat)}:${Math.round(c[0] / degLon)}`;
 
+  // Collapse runs: simply travelling through a cell is not revisiting it.
   const counts = new Map();
-  for (const c of coords) counts.set(key(c), (counts.get(key(c)) || 0) + 1);
+  let prevKey = null;
+  for (const c of coords) {
+    const k = key(c);
+    if (k !== prevKey) counts.set(k, (counts.get(k) || 0) + 1);
+    prevKey = k;
+  }
 
   let total = 0, repeated = 0;
   for (let i = 1; i < coords.length; i++) {
