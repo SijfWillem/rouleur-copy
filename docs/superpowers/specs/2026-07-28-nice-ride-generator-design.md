@@ -417,3 +417,77 @@ migration flag. Any other stored profile is a real decision and is left alone.
 Saved routes keep their own stored profile and are unaffected. Share links
 carry the profile name; a link created with `niceroad` re-uploads the profile
 on the recipient's side through the existing custom-profile mechanism.
+
+---
+
+## Outcome — what shipped, measured
+
+Status: **implemented**. 114 unit tests, `node --test tests/*.test.js`.
+
+Final acceptance measurement, from 52.3702, 4.8952 at a 40 km target with the
+tuned profile and scenic snapping off. Two runs gave identical results; a repeat
+run reporting 9.4 s reflects the browser caching identical BRouter URLs, not a
+speed improvement.
+
+| # | km | score | lights | open road | tarmac | retrace | escape | destination |
+|---|---|---|---|---|---|---|---|---|
+| **1** | 44.7 | 40 | **7** | **35%** | 86% | **21%** | 6.3 km | Broekzijder Molen (S) |
+| 2 | 41.6 | 38 | 15 | 42% | 84% | 13% | 6.3 km | Clara Maria (S) |
+| 3 | 38.5 | 33 | 18 | 40% | 86% | 14% | 10.1 km | open country (NE) |
+| 4 | 38.2 | 32 | 17 | 45% | 85% | 27% | 7.2 km | open country (NE) |
+| 5 | 42.2 | 32 | 20 | 29% | 84% | 9% | 11.0 km | Poldermolen (N) |
+
+Against the acceptance criteria: **3 of 5 met.**
+
+| criterion | target | measured | |
+|---|---|---|---|
+| traffic lights on the best ride | ≤ 6 | 7 | missed by one |
+| open road on the best ride | ≥ 40% | 35% | missed by 5 points |
+| retrace on the best ride | ≤ 10% | 21% | missed |
+| one of five crossing De Ronde Hoep | yes | yes | met |
+| generation time | < 45 s | 26.7 s | met |
+
+The criteria were **not** relaxed to fit this result. They had already been
+revised once, at integration, because the originals were unreachable by
+construction; revising them a second time to match an outcome would make them
+decoration.
+
+### Why it still misses, as far as is known
+
+No single candidate in any run satisfies lights, open road and retrace together,
+though different candidates satisfy each individually — option 2 clears open
+road, option 5 clears retrace. Ranking cannot conjure a ride the candidate pool
+doesn't contain.
+
+Widening the pool was tried and helped, partially: a third bow shape and using
+the top two destinations per corridor took the offered count from 3 to 5, and
+open road on the winner from 26% to 35%. Rebalancing the weights away from
+`escapeM` (30 → 15) toward open road and retrace helped in the same direction
+and did not close the gap.
+
+What has *not* been tried, in rough order of expected value:
+
+1. **More probe bearings.** Six, at 60°, is coarse for a city whose usable
+   corridors are narrow. Probes are nearly free — they run concurrently inside
+   the ~29 s Overpass wait — so twelve at 30° costs almost nothing.
+2. **More than three corridors.** `corridors.slice(0, 3)` is an inline
+   constant; runs finish at ~27 s against a 45 s budget.
+3. **Varying the turnaround distance per shape** rather than sharing one
+   `wantM`, which currently makes the three shapes differ only in bow width.
+4. **A different loop topology.** Everything here is a bowed out-and-back. A
+   genuine three-lobe circuit would attack retrace directly, which is the
+   criterion missed by the widest margin. This is the "nice-road segment graph"
+   idea the design deliberately deferred.
+
+### Known issues left open
+
+- `secondary` remains in `OPEN_CLASS`. Dutch N-roads are busy through-roads and
+  probably should not count as "open road you came out here for", but the
+  reference fixtures contain none, so there is no evidence either way.
+- Cue-sheet severity wording is approximate: cues are inferred from geometry
+  alone, and the ±35 m sampling window smooths a true 90° corner into "Bear".
+  BRouter returns real turn instructions that would be the better source.
+- The exported GPX carries both a `<trk>` and a cue `<rte>`; that combination is
+  unverified on real hardware and some units may import it as two items.
+- `tests/fixtures/capture.mjs` resolves its output directory in a way that
+  breaks on Windows (`new URL(".", …).pathname`). Dev-only script.
