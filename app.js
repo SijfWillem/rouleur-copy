@@ -1557,32 +1557,40 @@ async function generateLoops() {
   startGenLoadingAnim(start);
   const finish = () => { el.genBtn.disabled = false; el.genBtn.classList.remove("busy"); stopGenLoadingAnim(); };
 
-  // 1. Which way is out of town?
+  // 1 + 2. Which way is out of town, and where is worth riding to? These are
+  // independent, and measured wildly asymmetric: six BRouter probes take about
+  // 5 s (1.6 s each, two at a time) while the Overpass places lookup takes
+  // ~29 s. Run sequentially they ate the whole 45 s budget and only three
+  // candidates ever got routed. Overlapped, the probes hide inside the
+  // Overpass wait. The two Overpass calls stay serialised with each other —
+  // firing them together trips Overpass's concurrent-request limit.
   setGen(`Probing ${PROBE_BEARINGS} ways out of town…`);
-  const corridors = await probeEscapeCorridors(start, targetM);
+  const [corridors, placeData] = await Promise.all([
+    probeEscapeCorridors(start, targetM),
+    (async () => {
+      let places = [];
+      try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
+      if (places.length < 10) {
+        try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
+      }
+      let networkPoints = null;
+      if (el.useNetwork.checked) {
+        try {
+          const np = await fetchCycleNetwork(start, targetM * 0.5);
+          if (np.length >= 6) networkPoints = np;
+        } catch (e) { /* best-effort: the ride works without it */ }
+      }
+      return { places, networkPoints };
+    })(),
+  ]);
+  const places = placeData.places;
+  const networkPoints = placeData.networkPoints;
   if (corridors.length < 2) {
     finish();
     setGen("Couldn't find a clear way out of town from here — try moving the START pin, or a longer distance.", true);
     toast("No good way out of town from this spot", "error");
     return;
   }
-  // 2. Places worth riding to (optional — the ride works without them).
-  setGen("Finding places to ride to…");
-  let places = [];
-  try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
-  if (places.length < 10) {
-    try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
-  }
-
-  // Optional scenic snapping of the bow points onto the signed cycle network.
-  let networkPoints = null;
-  if (el.useNetwork.checked) {
-    try {
-      const np = await fetchCycleNetwork(start, targetM * 0.5);
-      if (np.length >= 6) networkPoints = np;
-    } catch (e) { /* best-effort: the ride works without it */ }
-  }
-
   // 3. Candidates: the best corridors, two shapes each.
   const plan = [];
   for (const corridor of corridors.slice(0, 3)) {
