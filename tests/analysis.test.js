@@ -82,6 +82,22 @@ test("classifyWay: an unclassified street with no speed limit is not open road",
 const { analyseRoute } = require("../lib.js");
 const fixture = (name) => require(`./fixtures/${name}.json`);
 
+// Synthetic `messages` tables for exercising analyseRoute's escape scan and
+// stop counting with exact, hand-controlled geometry — the real fixtures give
+// no control over exactly where an open stretch starts or how long it runs.
+const ANALYSIS_HEADER = [
+  "Longitude", "Latitude", "Elevation", "Distance", "CostPerKm", "ElevCost",
+  "TurnCost", "NodeCost", "InitialCost", "WayTags", "NodeTags", "Time", "Energy",
+];
+// One `messages` row: `dist` is the length of the segment ending at (lat, lon).
+function row({ lat, lon, dist, tags = "", node = "", nodeCost = 0 }) {
+  return [
+    Math.round(lon * 1000000), Math.round(lat * 1000000), 0, dist,
+    0, 0, 0, nodeCost, 0, tags, node, 0, 0,
+  ];
+}
+const table = (rows) => [ANALYSIS_HEADER, ...rows];
+
 test("analyseRoute counts traffic lights from NodeTags", () => {
   const fast = analyseRoute(fixture("fastbike").messages);
   assert.ok(fast.lights > 0, "the city leg definitely has traffic lights");
@@ -96,11 +112,22 @@ test("analyseRoute: the tuned profile stops far less than fastbike", () => {
   assert.ok(nice.stopsPerKm < fast.stopsPerKm, `${nice.stopsPerKm} < ${fast.stopsPerKm}`);
 });
 
-test("analyseRoute: stopsPerKm is profile-independent, unlike nodeCost", () => {
-  // The tuned profile prices a light at 120 vs trekking's 20, so nodeCost is
-  // only meaningful within one profile. stopsPerKm counts actual stops.
-  const nice = analyseRoute(fixture("niceroad").messages);
-  assert.ok(Math.abs(nice.stopsPerKm - nice.lights / (nice.totalM / 1000)) < 1e-9);
+test("analyseRoute: stopsPerKm is counted lights per km, unaffected by nodeCost", () => {
+  // Not derived from the same formula the implementation uses (that would pass
+  // even if the formula were wrong) — a synthetic route with a known light
+  // count and known distance, and a deliberately huge nodeCost on each light,
+  // to prove stopsPerKm doesn't scale with it.
+  const t = table([
+    row({ lat: 52.00, lon: 4.00, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.01, lon: 4.00, dist: 1000, tags: "highway=residential lit=yes", node: "highway=traffic_signals", nodeCost: 5000 }),
+    row({ lat: 52.02, lon: 4.00, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.03, lon: 4.00, dist: 1000, tags: "highway=residential lit=yes", node: "highway=traffic_signals", nodeCost: 5000 }),
+  ]);
+  const a = analyseRoute(t);
+  assert.equal(a.lights, 2);
+  assert.equal(a.totalM, 4000);
+  assert.equal(a.stopsPerKm, 0.5);
+  assert.equal(a.nodeCost, 10000, "sanity: the huge nodeCost was actually applied");
 });
 
 test("analyseRoute: total distance matches the route's track-length", () => {
@@ -114,6 +141,39 @@ test("analyseRoute finds where the ride escapes town", () => {
   assert.equal(typeof a.escapeM, "number");
   assert.ok(a.escapeM > 0 && a.escapeM < a.totalM);
   assert.ok(a.exitPoint && typeof a.exitPoint.lat === "number" && typeof a.exitPoint.lon === "number");
+});
+
+test("analyseRoute: escapeM latches — a second qualifying open stretch must not move it", () => {
+  // ~2000m of open country right after a short town stretch (clears the 1500m
+  // threshold early, at 200m in), then an urban interruption with a traffic
+  // light, then a SECOND ~2000m open stretch that would also qualify on its
+  // own. A regression that keeps scanning after escapeM is set would
+  // overwrite it with the second stretch's start (3200m) instead of keeping
+  // the first (200m).
+  const t = table([
+    row({ lat: 52.000, lon: 4.000, dist: 200, tags: "highway=residential lit=yes" }),
+    row({ lat: 52.010, lon: 4.000, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.020, lon: 4.000, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.030, lon: 4.000, dist: 1000, tags: "highway=residential lit=yes", node: "highway=traffic_signals" }),
+    row({ lat: 52.040, lon: 4.000, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.050, lon: 4.000, dist: 1000, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+  ]);
+  const a = analyseRoute(t);
+  assert.equal(a.escapeM, 200, "the small early value where the FIRST open stretch begins");
+  assert.ok(Math.abs(a.exitPoint.lat - 52.000) < 1e-4 && Math.abs(a.exitPoint.lon - 4.000) < 1e-4);
+});
+
+test("analyseRoute: an escape stretch that starts but never reaches 1500m is not an escape", () => {
+  // ~800m of open country as the very last thing in the route — a qualifying
+  // stretch begins but the route ends before it clears the threshold.
+  const t = table([
+    row({ lat: 52.000, lon: 4.000, dist: 500, tags: "highway=residential lit=yes" }),
+    row({ lat: 52.005, lon: 4.000, dist: 400, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+    row({ lat: 52.010, lon: 4.000, dist: 400, tags: "highway=unclassified surface=asphalt maxspeed=60" }),
+  ]);
+  const a = analyseRoute(t);
+  assert.equal(a.escapeM, null);
+  assert.equal(a.exitPoint, null);
 });
 
 test("analyseRoute: the tuned profile rides more genuine open road", () => {
