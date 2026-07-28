@@ -99,16 +99,21 @@ function row({ lat, lon, dist, tags = "", node = "", nodeCost = 0 }) {
 const table = (rows) => [ANALYSIS_HEADER, ...rows];
 
 test("analyseRoute counts traffic lights from NodeTags", () => {
+  // Exact, not just ">0": the fixtures are committed and deterministic, so an
+  // off-by-one in the NodeTags matcher (or a Distance/column shift) would
+  // slip through a loose inequality. Matches the design measurement exactly
+  // (Task 2: fastbike 7 lights).
   const fast = analyseRoute(fixture("fastbike").messages);
-  assert.ok(fast.lights > 0, "the city leg definitely has traffic lights");
-  assert.ok(fast.crossings > 0);
+  assert.equal(fast.lights, 7);
+  assert.equal(fast.crossings, 38);
   assert.equal(typeof fast.lights, "number");
 });
 
 test("analyseRoute: the tuned profile stops far less than fastbike", () => {
   const nice = analyseRoute(fixture("niceroad").messages);
   const fast = analyseRoute(fixture("fastbike").messages);
-  assert.ok(nice.lights < fast.lights, `${nice.lights} < ${fast.lights}`);
+  assert.equal(nice.lights, 1);
+  assert.equal(fast.lights, 7);
   assert.ok(nice.stopsPerKm < fast.stopsPerKm, `${nice.stopsPerKm} < ${fast.stopsPerKm}`);
 });
 
@@ -177,9 +182,13 @@ test("analyseRoute: an escape stretch that starts but never reaches 1500m is not
 });
 
 test("analyseRoute: the tuned profile rides more genuine open road", () => {
+  // Exact values, not just an inequality — pinned to the design measurement
+  // (Task 4: fastbike 0.183, niceroad 0.323) so a regression in the
+  // classifier can't silently narrow the gap while still passing "> ".
   const nice = analyseRoute(fixture("niceroad").messages);
   const fast = analyseRoute(fixture("fastbike").messages);
-  assert.ok(nice.openFrac > fast.openFrac, `${nice.openFrac} > ${fast.openFrac}`);
+  assert.ok(Math.abs(fast.openFrac - 0.183) < 0.001, `${fast.openFrac}`);
+  assert.ok(Math.abs(nice.openFrac - 0.323) < 0.001, `${nice.openFrac}`);
 });
 
 test("analyseRoute: escapeM is honest, not flattering — it can favour an arterial route", () => {
@@ -272,7 +281,10 @@ test("retraceFraction is ~0 for a clean loop", () => {
 });
 
 test("retraceFraction on a real out-and-back fixture is high", () => {
-  assert.ok(retraceFraction(require("./fixtures/outandback.json").coords) > 0.7);
+  // Tightened from > 0.7: the real value is 0.986, and the old buggy
+  // (pre-run-collapsing) metric's 0.996 also passed the loose > 0.7 form —
+  // a threshold that wide wouldn't have caught the regression it exists for.
+  assert.ok(retraceFraction(require("./fixtures/outandback.json").coords) > 0.95);
 });
 
 test("retraceFraction on a real one-way route is low", () => {
