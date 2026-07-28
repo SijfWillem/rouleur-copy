@@ -72,6 +72,66 @@ function filledElevations(coords) {
   return out;
 }
 
+// ---------- Way classification ----------
+// BRouter reports each way's tags as a space-separated "k=v k=v" string in the
+// messages table. These classifiers turn that into the handful of facts the
+// ride scoring needs.
+function parseWayTags(tags) {
+  const out = {};
+  const text = String(tags == null ? "" : tags).trim();
+  if (!text) return out;
+  for (const part of text.split(/\s+/)) {
+    const eq = part.indexOf("=");
+    if (eq > 0) out[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  return out;
+}
+
+// maxspeed comes in many shapes ("60", "NL:30", "30 mph") — take the number.
+const speedOf = (value) => {
+  const m = /(\d+)/.exec(value || "");
+  return m ? +m[1] : null;
+};
+
+const SMOOTH_SURFACE_WAY = /^(asphalt|concrete|concrete:plates|chipseal|paved)$/;
+const ROUGH_SURFACE_WAY = /^(paving_stones|sett|cobblestone|bricks|wood|metal)$/;
+const BAD_SMOOTHNESS = /^(bad|very_bad|horrible|very_horrible|impassable)$/;
+const URBAN_CLASS = new Set(["residential", "living_street", "service"]);
+const OPEN_CLASS = new Set(["unclassified", "tertiary", "secondary"]);
+const PATH_CLASS = new Set(["cycleway", "path"]);
+
+// Facts about one way. `urbanish` means "still in town" — measured to be far
+// more reliable than BRouter's estimated_town_class, which is suppressed on
+// riverside roads and so is absent throughout canal cities like Amsterdam.
+// `open` means "the kind of road you came out here for".
+function classifyWay(tags) {
+  const t = parseWayTags(tags);
+  const highway = t.highway || "";
+  const surface = (t.surface || "").toLowerCase();
+  const rough = BAD_SMOOTHNESS.test(t.smoothness || "");
+
+  let grade = "unknown";
+  if (UNPAVED_SURFACE.test(surface)) grade = "unpaved";
+  else if (ROUGH_SURFACE_WAY.test(surface)) grade = "rough";
+  else if (SMOOTH_SURFACE_WAY.test(surface)) grade = rough ? "rough" : "smooth";
+  else if (rough) grade = "rough";
+
+  const speed = speedOf(t.maxspeed);
+  const zoneSpeed = speedOf(t["zone:maxspeed"]);
+  const urbanish = t.lit === "yes"
+    || (speed !== null && speed <= 30)
+    || (zoneSpeed !== null && zoneSpeed <= 30)
+    || URBAN_CLASS.has(highway)
+    || grade === "rough";
+
+  // A cycleway is only "open road" when it isn't an urban sidepath: measurement
+  // showed cycleway share alone is worthless, the worse route had 54% of it.
+  const open = !urbanish && (OPEN_CLASS.has(highway) || (PATH_CLASS.has(highway) && grade === "smooth"));
+
+  const classOf = (key) => (t[key] == null ? null : speedOf(t[key]));
+  return { urbanish, open, surface: grade, forest: classOf("estimated_forest_class"), river: classOf("estimated_river_class") };
+}
+
 // ---------- Route colouring ----------
 function gradientColor(pct) {
   const a = Math.abs(pct);
@@ -459,6 +519,7 @@ if (typeof module !== "undefined" && module.exports) {
     haversine, destPoint, bearingFrom, compass,
     escapeHTML, escapeAttr,
     filledElevations,
+    parseWayTags, classifyWay,
     gradientColor, buildGradientSegments,
     classifySurface, computeSurface, buildSurfaceSegments,
     orderPointsByProximity, simplifyToWaypoints,
