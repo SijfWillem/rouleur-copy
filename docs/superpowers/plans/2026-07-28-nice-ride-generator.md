@@ -1857,12 +1857,50 @@ card rather than deciding which rides qualify.
 
 Only `SCORE_WEIGHTS`, `ESCAPE_FULL_M`, `STOPS_FULL_PER_KM` and `LIGHT_COST_M` may be adjusted, and only with a reason tied to the observed output:
 
+**Start from these three, measured at the end of Task 9.** All six candidates
+were routed by hand from 52.3702, 4.8952 at a 40 km target with the tuned
+profile, giving:
+
+| dir | lensFrac | km | off target | passes 15% gate | lights | score |
+|---|---|---|---|---|---|---|
+| S | 0.12 | 44.3 | 11% | yes | 10 | 42 |
+| S | 0.20 | 43.4 | 9% | yes | 7 | 37 |
+| N | 0.12 | 59.0 | 48% | no | 37 | 30 |
+| N | 0.20 | 59.8 | 49% | no | 31 | 35 |
+| NE | 0.12 | 44.4 | 11% | yes | 18 | 46 |
+| NE | 0.20 | 48.0 | 20% | no | 11 | 53 |
+
+1. **Every candidate overshoots — not one undershoots.** With `escapeM` ≈ 6–7 km,
+   `wantM = max(escapeM + 1000, targetM * 0.34)` resolves to 13.6 km, and a
+   bowed there-and-back to 13.6 km measures 44 km against a 40 km target. The
+   0.34 factor is simply wrong for this geometry; try ≈ 0.30 and re-measure.
+   Fixing this alone should recover the dropped candidates, since three of the
+   six are excluded purely for being long.
+2. **The stops term is far too lenient: an 18-light ride outscores a 7-light
+   one.** At `STOPS_FULL_PER_KM = 1.0`, 18 lights over 44 km (0.41/km) still
+   keeps 60% of the stops points. A pleasant country ride measures 0.05–0.16
+   lights/km. Try `STOPS_FULL_PER_KM ≈ 0.4` so 0.41/km scores ~0, and check the
+   7-light ride then beats the 18-light one.
+3. **The best ride is being thrown away by the distance gate.** NE/0.20 scored
+   53 — the highest of all six, with 11 lights — and was rejected for being 20%
+   long. Once (1) is fixed, re-check whether the 15% gate still discards the
+   winner; if it does, that is an argument for widening the default tolerance
+   rather than for accepting a worse ride.
+
+Also worth checking, and left open deliberately: **corridor ranking does not
+predict ride quality.** The N corridor ranked in the top three on probe escape
+cost, then produced 59 km rides with 31–37 lights. A probe 8 km out may simply
+not say much about a 40 km loop. If the numbers above cannot be reached by
+weights, this is the next thing to question.
+
 | Symptom | Adjustment |
 |---|---|
-| Best ride has too many lights | raise `SCORE_WEIGHTS.stops`, or lower `STOPS_FULL_PER_KM` so stop-cost bites sooner |
+| Best ride has too many lights | lower `STOPS_FULL_PER_KM` (see 2 above), or raise `SCORE_WEIGHTS.stops` |
+| Fewer than five options offered | candidates are failing the distance gate — fix the `wantM` factor first (see 1 above) before touching the gate |
 | Best ride dawdles in town before escaping | raise `SCORE_WEIGHTS.escape`, or lower `ESCAPE_FULL_M` |
-| All five rides head the same way | that is expected and intended — the user chose "best five, any direction" |
+| All five rides head the same way | that is expected and intended — the owner chose "best five, any direction" |
 | Rides are pretty but rough | raise `SCORE_WEIGHTS.tarmac` |
+| A whole direction produces awful rides | corridor ranking is mispredicting; consider scoring corridors on probe lights per km rather than escape distance |
 | No ride reaches the polders | check `wantM` in `generateLoops`; the turnaround may be too close |
 
 Re-run Step 1 after each change. Then re-run `node --test tests/*.test.js` — the fixture ranking test in Task 6 must still pass, since it encodes the measured improvement.
