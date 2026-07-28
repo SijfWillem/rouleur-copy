@@ -555,7 +555,9 @@ git commit -m "Add way classification for ride scoring"
 
 **Interfaces:**
 - Consumes: `classifyWay` (Task 3), fixtures (Task 2).
-- Produces: `analyseRoute(messages) -> { totalM, lights, crossings, nodeCost, nodeCostPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }`. `escapeM`/`exitPoint` are `null` when the route never clears town. Used by `scoreRide` (Task 6), corridor ranking (Task 7) and the generator (Task 9).
+- Produces: `analyseRoute(messages) -> { totalM, lights, crossings, nodeCost, nodeCostPerKm, stopsPerKm, escapeM, exitPoint, openFrac, smoothFrac, roughFrac, unpavedFrac, scenery }`. `escapeM`/`exitPoint` are `null` when the route never clears town. Used by `scoreRide` (Task 6), corridor ranking (Task 7) and the generator (Task 9).
+
+**Why `stopsPerKm` exists alongside `nodeCost`:** Task 1 raised the traffic-light node cost from 20 to 120, which makes `nodeCost` **profile-dependent** — measured, the tuned profile's single light costs 120 while `fastbike`'s seven lights cost 140, so the two are not comparable. `nodeCost` stays as reported information (it is BRouter's own verdict on a route within one profile), but the score must use `stopsPerKm = lights / km`, which counts real signal-controlled stops and means the same thing in every profile. Measured on the reference leg: `fastbike` 0.47/km, tuned 0.065/km, `fastbike-lowtraffic` 1.35/km.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -578,8 +580,15 @@ test("analyseRoute counts traffic lights from NodeTags", () => {
 test("analyseRoute: the tuned profile stops far less than fastbike", () => {
   const nice = analyseRoute(fixture("niceroad").messages);
   const fast = analyseRoute(fixture("fastbike").messages);
-  assert.ok(nice.nodeCost < fast.nodeCost, `${nice.nodeCost} < ${fast.nodeCost}`);
-  assert.ok(nice.lights < fast.lights);
+  assert.ok(nice.lights < fast.lights, `${nice.lights} < ${fast.lights}`);
+  assert.ok(nice.stopsPerKm < fast.stopsPerKm, `${nice.stopsPerKm} < ${fast.stopsPerKm}`);
+});
+
+test("analyseRoute: stopsPerKm is profile-independent, unlike nodeCost", () => {
+  // The tuned profile prices a light at 120 vs trekking's 20, so nodeCost is
+  // only meaningful within one profile. stopsPerKm counts actual stops.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  assert.ok(Math.abs(nice.stopsPerKm - nice.lights / (nice.totalM / 1000)) < 1e-9);
 });
 
 test("analyseRoute: total distance matches the route's track-length", () => {
@@ -722,6 +731,10 @@ function analyseRoute(messages) {
 
   const km = a.totalM / 1000;
   a.nodeCostPerKm = km > 0 ? a.nodeCost / km : 0;
+  // The score uses stopsPerKm, not nodeCost: node costs are set by the active
+  // profile (the tuned one prices a light at 120, trekking at 20), so nodeCost
+  // cannot be compared between profiles. Counted stops can.
+  a.stopsPerKm = km > 0 ? a.lights / km : 0;
   if (a.totalM > 0) {
     a.openFrac = openM / a.totalM;
     a.smoothFrac = smoothM / a.totalM;
@@ -883,7 +896,7 @@ test("scoreRide penalises retracing", () => {
 });
 
 test("scoreRide never returns a component outside its weight", () => {
-  const analysis = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0,
+  const analysis = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
     escapeM: 0, exitPoint: { lat: 52, lon: 4 }, openFrac: 5, smoothFrac: 5,
     roughFrac: 0, unpavedFrac: 0, scenery: 5 };
   const { parts } = scoreRide({ analysis, retrace: 0 });
@@ -892,8 +905,17 @@ test("scoreRide never returns a component outside its weight", () => {
   assert.equal(parts.tarmac, SCORE_WEIGHTS.tarmac);
 });
 
+test("scoreRide's stops component uses counted stops, not BRouter's nodeCost", () => {
+  // nodeCost is priced by whichever profile ran; stopsPerKm is comparable.
+  const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 9999, nodeCostPerKm: 999,
+    stopsPerKm: 0, escapeM: 0, exitPoint: null, openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0 };
+  assert.equal(scoreRide({ analysis: base, retrace: 0 }).parts.stops, SCORE_WEIGHTS.stops);
+  const stoppy = scoreRide({ analysis: { ...base, stopsPerKm: 1.0 }, retrace: 0 });
+  assert.equal(stoppy.parts.stops, 0);
+});
+
 test("scoreRide punishes gravel harder than brick", () => {
-  const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0,
+  const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
     escapeM: 0, exitPoint: null, openFrac: 0, scenery: 0 };
   const brick = scoreRide({ analysis: { ...base, smoothFrac: 0.8, roughFrac: 0.2, unpavedFrac: 0 }, retrace: 0 });
   const gravel = scoreRide({ analysis: { ...base, smoothFrac: 0.8, roughFrac: 0, unpavedFrac: 0.2 }, retrace: 0 });
@@ -919,15 +941,18 @@ Expected: FAIL — `scoreRide is not a function`.
 // Weights are a deliberate statement of what "nice" means for a road bike:
 // getting out of town and not stopping matter most. Tune here, in one place.
 const SCORE_WEIGHTS = { escape: 30, stops: 25, tarmac: 20, openRoad: 15, scenery: 10, retrace: 15 };
-const ESCAPE_FULL_M = 8000;   // escaping in 0 m scores full marks, 8 km scores none
-const STOPS_FULL_COST = 40;   // BRouter NodeCost per km at which the stops score hits zero
+const ESCAPE_FULL_M = 8000;      // escaping in 0 m scores full marks, 8 km scores none
+// Traffic lights per km at which the stops score hits zero. Measured on the
+// reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic 1.35/km.
+// Deliberately NOT BRouter's nodeCost, which each profile prices differently.
+const STOPS_FULL_PER_KM = 1.0;
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 function scoreRide({ analysis, retrace = 0 }) {
   const parts = {
     escape: SCORE_WEIGHTS.escape * (analysis.escapeM == null ? 0 : clamp01(1 - analysis.escapeM / ESCAPE_FULL_M)),
-    stops: SCORE_WEIGHTS.stops * clamp01(1 - (analysis.nodeCostPerKm || 0) / STOPS_FULL_COST),
+    stops: SCORE_WEIGHTS.stops * clamp01(1 - (analysis.stopsPerKm || 0) / STOPS_FULL_PER_KM),
     tarmac: SCORE_WEIGHTS.tarmac * clamp01((analysis.smoothFrac || 0) - 0.5 * (analysis.roughFrac || 0) - 1.5 * (analysis.unpavedFrac || 0)),
     openRoad: SCORE_WEIGHTS.openRoad * clamp01(analysis.openFrac || 0),
     scenery: SCORE_WEIGHTS.scenery * clamp01(analysis.scenery || 0),
@@ -1700,11 +1725,11 @@ Acceptance, from the spec:
 
 - [ ] **Step 2: Calibrate if a criterion misses**
 
-Only `SCORE_WEIGHTS`, `ESCAPE_FULL_M`, `STOPS_FULL_COST` and `LIGHT_COST_M` may be adjusted, and only with a reason tied to the observed output:
+Only `SCORE_WEIGHTS`, `ESCAPE_FULL_M`, `STOPS_FULL_PER_KM` and `LIGHT_COST_M` may be adjusted, and only with a reason tied to the observed output:
 
 | Symptom | Adjustment |
 |---|---|
-| Best ride has too many lights | raise `SCORE_WEIGHTS.stops`, or lower `STOPS_FULL_COST` so stop-cost bites sooner |
+| Best ride has too many lights | raise `SCORE_WEIGHTS.stops`, or lower `STOPS_FULL_PER_KM` so stop-cost bites sooner |
 | Best ride dawdles in town before escaping | raise `SCORE_WEIGHTS.escape`, or lower `ESCAPE_FULL_M` |
 | All five rides head the same way | that is expected and intended — the user chose "best five, any direction" |
 | Rides are pretty but rough | raise `SCORE_WEIGHTS.tarmac` |
