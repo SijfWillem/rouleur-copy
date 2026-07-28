@@ -690,10 +690,6 @@ function withinDistanceGate(distance, targetM, tolerance = 0.15) {
 // A traffic light on the way out is worth this much extra detour: it is the
 // stop-start riding, not the distance, that spoils the first few kilometres.
 const LIGHT_COST_M = 400;
-// A second way home is only worth it if it isn't much dearer than the best.
-const SECOND_EXIT_TOLERANCE = 1.5;
-// ...and only if it actually goes somewhere else.
-const SECOND_EXIT_MIN_ANGLE = 45;
 // Half the ride must not be spent escaping and coming back.
 const MAX_ESCAPE_SHARE = 0.5;
 const TURNAROUND_SECTOR = 42; // degrees either side of the corridor bearing
@@ -704,18 +700,6 @@ function rankCorridors(probes, targetM) {
     .filter((p) => 2 * p.analysis.escapeM <= MAX_ESCAPE_SHARE * targetM)
     .map((p) => ({ ...p, escapeCost: p.analysis.escapeM + (p.analysis.lights || 0) * LIGHT_COST_M }))
     .sort((a, b) => a.escapeCost - b.escapeCost);
-}
-
-function pickSecondExit(ranked) {
-  if (!ranked || ranked.length < 2) return null;
-  const best = ranked[0];
-  const budget = best.escapeCost * SECOND_EXIT_TOLERANCE;
-  for (let i = 1; i < ranked.length; i++) {
-    const c = ranked[i];
-    const apart = Math.abs(((c.bearing - best.bearing + 540) % 360) - 180);
-    if (c.escapeCost <= budget && apart >= SECOND_EXIT_MIN_ANGLE) return c;
-  }
-  return null;
 }
 
 // The place to ride out to: in the corridor, past the edge of town, and as
@@ -741,18 +725,22 @@ const SHAPE_VARIANTS = [
   { lensFrac: 0.20, side: -1 },
 ];
 
-// The ride: out through the edge of town, a lens-shaped loop out in the
-// country, home through a different edge when there is one. The lens geometry
-// is deliberately applied to the exit -> turnaround axis rather than from the
-// pin, so the bulge happens where the good roads are.
-function buildCandidateWaypoints({ start, exitPoint, turnaround, exitPoint2, variant }) {
-  const d = haversine(exitPoint.lat, exitPoint.lon, turnaround.lat, turnaround.lon);
-  const theta = bearingFrom(exitPoint, turnaround);
+// A lens-shaped ride out to the turnaround and back on the other side.
+//
+// The city-exit point is deliberately NOT a waypoint here. Measured at
+// integration: forcing the route through it took a 40 km ride from 3 traffic
+// lights to 18. The exit point is discovered by a probe fired along its own
+// bearing, so it sits off the line to the turnaround, and the router detours
+// across town to touch it. Corridors are for choosing a *direction*; the
+// route itself is left free to find its own way out.
+function buildCandidateWaypoints({ start, turnaround, variant }) {
+  const d = haversine(start.lat, start.lon, turnaround.lat, turnaround.lon);
+  const theta = bearingFrom(start, turnaround);
   const width = variant.lensFrac * d;
-  const mid = destPoint(exitPoint.lat, exitPoint.lon, theta, d * 0.5);
+  const mid = destPoint(start.lat, start.lon, theta, d * 0.5);
   const outVia = destPoint(mid.lat, mid.lon, theta + 90 * variant.side, width);
   const retVia = destPoint(mid.lat, mid.lon, theta - 90 * variant.side, width);
-  return [start, exitPoint, outVia, turnaround, retVia, exitPoint2 || exitPoint, start];
+  return [start, outVia, turnaround, retVia, start];
 }
 
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
@@ -771,7 +759,7 @@ if (typeof module !== "undefined" && module.exports) {
     buildGPXDocument, encodeRoutePayload, decodeRouteHash,
     retraceFraction,
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
-    rankCorridors, pickSecondExit, chooseTurnaround,
+    rankCorridors, chooseTurnaround,
     SHAPE_VARIANTS, buildCandidateWaypoints,
   };
 }

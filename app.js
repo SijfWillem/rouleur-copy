@@ -1507,16 +1507,20 @@ async function probeEscapeCorridors(start, targetM) {
 }
 
 // Route one candidate and measure it. Returns null if it won't route.
-async function routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM }) {
+// The corridor supplies only a bearing and the escape distance that keeps the
+// turnaround beyond town — its exit point is never threaded into the route.
+async function routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints }) {
   const escapeM = corridor.analysis.escapeM;
-  const exitPoint = corridor.analysis.exitPoint;
   const turnaround = chooseTurnaround({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM })
     || { ...destPoint(start.lat, start.lon, corridor.bearing, wantM), name: null, kind: "attraction" };
-  const waypoints = buildCandidateWaypoints({
-    start, exitPoint, turnaround,
-    exitPoint2: secondExit ? secondExit.analysis.exitPoint : null,
-    variant,
-  });
+  const waypoints = buildCandidateWaypoints({ start, turnaround, variant });
+  // "Add scenic cycle detours" — pull the two bow points onto signed cycle
+  // junctions when the rider asked for it. Without this the checkbox is dead UI.
+  if (networkPoints && networkPoints.length) {
+    const tol = 0.6 * haversine(start.lat, start.lon, turnaround.lat, turnaround.lon) * variant.lensFrac + 800;
+    waypoints[1] = snapNear(networkPoints, waypoints[1], tol) || waypoints[1];
+    waypoints[3] = snapNear(networkPoints, waypoints[3], tol) || waypoints[3];
+  }
   let route;
   try { route = await routeVia(waypoints, el.profile.value); }
   catch (e) { return null; }
@@ -1527,7 +1531,8 @@ async function routeCandidate({ start, corridor, secondExit, variant, targetM, p
   return {
     ...route, waypoints, analysis, retrace, score, parts,
     bearing: corridor.bearing,
-    exitPoint,
+    // Reported by the route itself, for the card's "x km to open road" fact.
+    exitPoint: analysis.exitPoint,
     town: turnaround.name || "open country",
     destKind: turnaround.kind || "town",
     dest: turnaround,
@@ -1561,14 +1566,21 @@ async function generateLoops() {
     toast("No good way out of town from this spot", "error");
     return;
   }
-  const secondExit = pickSecondExit(corridors);
-
   // 2. Places worth riding to (optional — the ride works without them).
   setGen("Finding places to ride to…");
   let places = [];
   try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
   if (places.length < 10) {
     try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
+  }
+
+  // Optional scenic snapping of the bow points onto the signed cycle network.
+  let networkPoints = null;
+  if (el.useNetwork.checked) {
+    try {
+      const np = await fetchCycleNetwork(start, targetM * 0.5);
+      if (np.length >= 6) networkPoints = np;
+    } catch (e) { /* best-effort: the ride works without it */ }
   }
 
   // 3. Candidates: the best corridors, two shapes each.
@@ -1584,10 +1596,10 @@ async function generateLoops() {
     const { corridor, variant } = plan[i];
     // Aim the turnaround so the loop lands on target, then correct once.
     let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.34);
-    let candidate = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+    let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
     if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
       wantM = Math.max(corridor.analysis.escapeM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
-      const retry = await routeCandidate({ start, corridor, secondExit, variant, targetM, places, wantM });
+      const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
       if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
     if (candidate) scored.push(candidate);
