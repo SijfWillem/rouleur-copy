@@ -1427,32 +1427,40 @@ async function generateLoops() {
   startGenLoadingAnim(start);
   const finish = () => { el.genBtn.disabled = false; el.genBtn.classList.remove("busy"); stopGenLoadingAnim(); };
 
-  // 1. Which way is out of town?
+  // 1 + 2. Which way is out of town, and where is worth riding to? These are
+  // independent, and measured wildly asymmetric: six BRouter probes take about
+  // 5 s (1.6 s each, two at a time) while the Overpass places lookup takes
+  // ~29 s. Run sequentially they ate the whole 45 s budget and only three
+  // candidates ever got routed. Overlapped, the probes hide inside the
+  // Overpass wait. The two Overpass calls stay serialised with each other —
+  // firing them together trips Overpass's concurrent-request limit.
   setGen(`Probing ${PROBE_BEARINGS} ways out of town…`);
-  const corridors = await probeEscapeCorridors(start, targetM);
+  const [corridors, placeData] = await Promise.all([
+    probeEscapeCorridors(start, targetM),
+    (async () => {
+      let places = [];
+      try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
+      if (places.length < 10) {
+        try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
+      }
+      let networkPoints = null;
+      if (el.useNetwork.checked) {
+        try {
+          const np = await fetchCycleNetwork(start, targetM * 0.5);
+          if (np.length >= 6) networkPoints = np;
+        } catch (e) { /* best-effort: the ride works without it */ }
+      }
+      return { places, networkPoints };
+    })(),
+  ]);
+  const places = placeData.places;
+  const networkPoints = placeData.networkPoints;
   if (corridors.length < 2) {
     finish();
     setGen("Couldn't find a clear way out of town from here — try moving the START pin, or a longer distance.", true);
     toast("No good way out of town from this spot", "error");
     return;
   }
-  // 2. Places worth riding to (optional — the ride works without them).
-  setGen("Finding places to ride to…");
-  let places = [];
-  try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
-  if (places.length < 10) {
-    try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
-  }
-
-  // Optional scenic snapping of the bow points onto the signed cycle network.
-  let networkPoints = null;
-  if (el.useNetwork.checked) {
-    try {
-      const np = await fetchCycleNetwork(start, targetM * 0.5);
-      if (np.length >= 6) networkPoints = np;
-    } catch (e) { /* best-effort: the ride works without it */ }
-  }
-
   // 3. Candidates: the best corridors, two shapes each.
   const plan = [];
   for (const corridor of corridors.slice(0, 3)) {
@@ -1645,6 +1653,21 @@ git commit -m "Show ride quality facts on the generated option cards"
 - Consumes: nothing.
 - Produces: `migrateProfilePref(prefs) -> prefs` (new object, never mutates the input).
 
+**A robustness bug this task must also fix, found at integration.** If the
+stored `profile` preference names something that is not an `<option>` in the
+dropdown, `el.profile.value = p.profile` silently leaves the select's value as
+the empty string. Every subsequent routing request then goes out with
+`profile=`, BRouter answers **404**, and the entire app appears broken — the
+generator reports "couldn't find a clear way out of town", manual routes fall
+back to straight lines, and nothing anywhere says why. Observed exactly this
+during integration testing.
+
+This is a pre-existing bug, not one this feature introduced, but this task is
+where profiles are touched and it becomes much more likely once a profile id is
+added and a migration starts rewriting the stored value. `applyPrefs` must
+validate the stored profile against the actual options and fall back to the
+first one, so a bad or stale preference costs you the default instead of the app.
+
 - [ ] **Step 1: Write the failing tests**
 
 ```js
@@ -1716,7 +1739,8 @@ Expected: PASS.
             <option value="niceroad">Nice road ride 🌿</option>
 ```
 
-`app.js` — in `applyPrefs`, run the migration and persist it:
+`app.js` — in `applyPrefs`, run the migration, persist it, and never let a
+stored profile that no longer exists leave the select empty:
 
 ```js
 function applyPrefs() {
@@ -1726,8 +1750,26 @@ function applyPrefs() {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch {}
   }
   if (p.routeName != null) el.routeName.value = p.routeName;
+  // A stored profile that isn't in the dropdown would leave the select's value
+  // as "", and every route would then be requested with `profile=` — BRouter
+  // answers 404 and the whole app looks broken with nothing explaining why.
+  // Fall back to the default instead.
+  if (p.profile && [...el.profile.options].some((o) => o.value === p.profile)) {
+    el.profile.value = p.profile;
+  } else {
+    el.profile.value = el.profile.options[0].value;
+  }
   // ...rest of the existing body unchanged, reading from `p`
 }
+```
+
+Verify it in the browser, since it cannot be unit-tested:
+
+```js
+localStorage.setItem("pedalplotter.prefs.v1", JSON.stringify({ profile: "no-such-profile" }));
+location.reload();
+// after reload — must be a real profile, never "":
+el.profile.value
 ```
 
 Add `profileMigration: loadPrefs().profileMigration,` to the object `savePrefs` writes, so saving prefs later doesn't drop the flag and re-trigger the migration.
