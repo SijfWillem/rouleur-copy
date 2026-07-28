@@ -216,8 +216,12 @@ missing those tags contribute 0.
 
 `open` is true when **not** `urbanish` **and** either:
 
-- `highway` in {`unclassified`, `tertiary`, `secondary`} — `primary`/`trunk`
-  excluded as busy; or
+- `highway` in {`unclassified`, `tertiary`, `secondary`} **carrying an explicit
+  `maxspeed` of 60 km/h or more** — `primary`/`trunk` excluded as busy. The
+  speed requirement was added during implementation on measured evidence: town
+  streets tagged `unclassified` carry no `maxspeed`, and accepting the class
+  alone scored a town route 77% open against a country route's 42% — backwards.
+  Requiring ≥60 flips it to 18% vs 32%; or
 - `highway` in {`cycleway`, `path`} **and** `surface` in {`asphalt`,
   `concrete`, `concrete:plates`} — the car-free asphalt polder lanes, which are
   the best road-bike surface in the reference area (18% of the winning route).

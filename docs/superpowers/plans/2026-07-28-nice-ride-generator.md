@@ -414,6 +414,13 @@ test("classifyWay: a 60 km/h asphalt polder lane is open and smooth", () => {
   assert.equal(w.surface, "smooth");
 });
 
+test("classifyWay: an unclassified street with no speed limit is not open road", () => {
+  // Measured: town streets tagged `unclassified` carry no maxspeed, and accepting
+  // the class alone scored a town route 77% open against a country route's 42%.
+  assert.equal(classifyWay("highway=unclassified surface=asphalt").open, false);
+  assert.equal(classifyWay("highway=tertiary surface=asphalt maxspeed=50").open, false);
+});
+
 test("classifyWay: an unlit asphalt cycleway counts as open road", () => {
   // The car-free polder lanes — the best road-bike surface in the reference area.
   assert.equal(classifyWay("highway=cycleway surface=asphalt").open, true);
@@ -517,9 +524,18 @@ function classifyWay(tags) {
     || URBAN_CLASS.has(highway)
     || grade === "rough";
 
-  // A cycleway is only "open road" when it isn't an urban sidepath: measurement
+  // "Open road" needs an explicit rural speed limit, not just a rural-sounding
+  // class: measured on the fixtures, `unclassified` streets inside towns carry
+  // no maxspeed tag, so accepting the class alone scored fastbike's town route
+  // 77% open against the tuned profile's 42% — backwards. Requiring >= 60 km/h
+  // flips it to 18% vs 32%, matching the design measurement.
+  // A cycleway needs no speed limit but must not be an urban sidepath, which
+  // the urbanish test above (lit, 30-zones, brick) already excludes: measurement
   // showed cycleway share alone is worthless, the worse route had 54% of it.
-  const open = !urbanish && (OPEN_CLASS.has(highway) || (PATH_CLASS.has(highway) && grade === "smooth"));
+  const open = !urbanish && (
+    (OPEN_CLASS.has(highway) && speed !== null && speed >= 60)
+    || (PATH_CLASS.has(highway) && grade === "smooth")
+  );
 
   const classOf = (key) => (t[key] == null ? null : speedOf(t[key]));
   return { urbanish, open, surface: grade, forest: classOf("estimated_forest_class"), river: classOf("estimated_river_class") };
@@ -604,10 +620,23 @@ test("analyseRoute finds where the ride escapes town", () => {
   assert.ok(a.exitPoint && typeof a.exitPoint.lat === "number" && typeof a.exitPoint.lon === "number");
 });
 
-test("analyseRoute: the tuned profile gets out of town sooner and rides more open road", () => {
+test("analyseRoute: the tuned profile rides more genuine open road", () => {
   const nice = analyseRoute(fixture("niceroad").messages);
   const fast = analyseRoute(fixture("fastbike").messages);
   assert.ok(nice.openFrac > fast.openFrac, `${nice.openFrac} > ${fast.openFrac}`);
+});
+
+test("analyseRoute: escapeM is honest, not flattering — it can favour an arterial route", () => {
+  // Measured: fastbike reaches sustained open country at ~4.6 km by taking an
+  // arterial, while the tuned profile takes ~6.3 km of quiet streets. That is
+  // real, and escapeM must not be fudged to hide it — the arterial pays for it
+  // in the stops component (0.49 stops/km vs 0.066), and the composite score in
+  // Task 6 is what ranks rides. Within one generation run every candidate shares
+  // a profile, so this cross-profile quirk does not affect ranking in the app.
+  const nice = analyseRoute(fixture("niceroad").messages);
+  const fast = analyseRoute(fixture("fastbike").messages);
+  assert.ok(nice.escapeM > fast.escapeM, "documents the measured reality");
+  assert.ok(nice.stopsPerKm < fast.stopsPerKm / 5, "and what the tuned profile buys instead");
 });
 
 test("analyseRoute fractions are proportions that never exceed 1", () => {
