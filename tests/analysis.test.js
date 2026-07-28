@@ -264,6 +264,65 @@ test("retraceFraction handles degenerate input", () => {
   assert.equal(retraceFraction(null), 0);
 });
 
+const { scoreRide, withinDistanceGate, SCORE_WEIGHTS } = require("../lib.js");
+
+test("scoreRide ranks the tuned route above fastbike above lowtraffic", () => {
+  const of = (name) => scoreRide({ analysis: analyseRoute(fixture(name).messages), retrace: 0 }).score;
+  const nice = of("niceroad"), fast = of("fastbike"), low = of("lowtraffic");
+  assert.ok(nice > fast, `niceroad ${nice} > fastbike ${fast}`);
+  assert.ok(fast > low, `fastbike ${fast} > lowtraffic ${low}`);
+});
+
+test("scoreRide gives no escape credit to a ride that never leaves town", () => {
+  const analysis = { ...analyseRoute(fixture("niceroad").messages), escapeM: null, exitPoint: null };
+  assert.equal(scoreRide({ analysis, retrace: 0 }).parts.escape, 0);
+});
+
+test("scoreRide gives full escape credit for escaping immediately", () => {
+  const analysis = { ...analyseRoute(fixture("niceroad").messages), escapeM: 0 };
+  assert.equal(scoreRide({ analysis, retrace: 0 }).parts.escape, SCORE_WEIGHTS.escape);
+});
+
+test("scoreRide penalises retracing", () => {
+  const analysis = analyseRoute(fixture("niceroad").messages);
+  const clean = scoreRide({ analysis, retrace: 0 }).score;
+  const doubled = scoreRide({ analysis, retrace: 1 }).score;
+  assert.equal(clean - doubled, SCORE_WEIGHTS.retrace);
+});
+
+test("scoreRide never returns a component outside its weight", () => {
+  const analysis = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    escapeM: 0, exitPoint: { lat: 52, lon: 4 }, openFrac: 5, smoothFrac: 5,
+    roughFrac: 0, unpavedFrac: 0, scenery: 5 };
+  const { parts } = scoreRide({ analysis, retrace: 0 });
+  assert.equal(parts.openRoad, SCORE_WEIGHTS.openRoad);
+  assert.equal(parts.scenery, SCORE_WEIGHTS.scenery);
+  assert.equal(parts.tarmac, SCORE_WEIGHTS.tarmac);
+});
+
+test("scoreRide's stops component uses counted stops, not BRouter's nodeCost", () => {
+  // nodeCost is priced by whichever profile ran; stopsPerKm is comparable.
+  const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 9999, nodeCostPerKm: 999,
+    stopsPerKm: 0, escapeM: 0, exitPoint: null, openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0 };
+  assert.equal(scoreRide({ analysis: base, retrace: 0 }).parts.stops, SCORE_WEIGHTS.stops);
+  const stoppy = scoreRide({ analysis: { ...base, stopsPerKm: 1.0 }, retrace: 0 });
+  assert.equal(stoppy.parts.stops, 0);
+});
+
+test("scoreRide punishes gravel harder than brick", () => {
+  const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    escapeM: 0, exitPoint: null, openFrac: 0, scenery: 0 };
+  const brick = scoreRide({ analysis: { ...base, smoothFrac: 0.8, roughFrac: 0.2, unpavedFrac: 0 }, retrace: 0 });
+  const gravel = scoreRide({ analysis: { ...base, smoothFrac: 0.8, roughFrac: 0, unpavedFrac: 0.2 }, retrace: 0 });
+  assert.ok(gravel.parts.tarmac < brick.parts.tarmac);
+});
+
+test("withinDistanceGate accepts within tolerance and rejects beyond", () => {
+  assert.equal(withinDistanceGate(41000, 40000), true);
+  assert.equal(withinDistanceGate(47000, 40000), false);
+  assert.equal(withinDistanceGate(47000, 40000, 0.25), true);
+});
+
 test("retraceFraction is ~0 for a densely-sampled straight line", () => {
   // The test that matters most. BRouter samples roughly every 18 m, so with 60 m
   // cells most consecutive points share a cell. Counting those as revisits scored

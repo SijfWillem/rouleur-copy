@@ -654,6 +654,38 @@ function retraceFraction(coords, cellM = 60) {
   return total > 0 ? Math.min(1, repeated / total) : 0;
 }
 
+// ---------- Ride scoring ----------
+// Weights are a deliberate statement of what "nice" means for a road bike:
+// getting out of town and not stopping matter most. Tune here, in one place.
+const SCORE_WEIGHTS = { escape: 30, stops: 25, tarmac: 20, openRoad: 15, scenery: 10, retrace: 15 };
+const ESCAPE_FULL_M = 8000;      // escaping in 0 m scores full marks, 8 km scores none
+// Traffic lights per km at which the stops score hits zero. Measured on the
+// reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic 1.35/km.
+// Deliberately NOT BRouter's nodeCost, which each profile prices differently.
+const STOPS_FULL_PER_KM = 1.0;
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+function scoreRide({ analysis, retrace = 0 }) {
+  const parts = {
+    escape: SCORE_WEIGHTS.escape * (analysis.escapeM == null ? 0 : clamp01(1 - analysis.escapeM / ESCAPE_FULL_M)),
+    stops: SCORE_WEIGHTS.stops * clamp01(1 - (analysis.stopsPerKm || 0) / STOPS_FULL_PER_KM),
+    tarmac: SCORE_WEIGHTS.tarmac * clamp01((analysis.smoothFrac || 0) - 0.5 * (analysis.roughFrac || 0) - 1.5 * (analysis.unpavedFrac || 0)),
+    openRoad: SCORE_WEIGHTS.openRoad * clamp01(analysis.openFrac || 0),
+    scenery: SCORE_WEIGHTS.scenery * clamp01(analysis.scenery || 0),
+    retrace: -SCORE_WEIGHTS.retrace * clamp01(retrace),
+  };
+  let score = 0;
+  for (const k of Object.keys(parts)) score += parts[k];
+  return { score, parts };
+}
+
+// Distance is a gate, not a score: a lovely ride of the wrong length is no use.
+function withinDistanceGate(distance, targetM, tolerance = 0.15) {
+  if (!targetM) return true;
+  return Math.abs(distance - targetM) / targetM <= tolerance;
+}
+
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -669,5 +701,6 @@ if (typeof module !== "undefined" && module.exports) {
     reconcileSavedRoutes, unsyncedRoutes,
     buildGPXDocument, encodeRoutePayload, decodeRouteHash,
     retraceFraction,
+    SCORE_WEIGHTS, scoreRide, withinDistanceGate,
   };
 }
