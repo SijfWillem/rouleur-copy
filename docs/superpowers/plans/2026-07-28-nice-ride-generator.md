@@ -815,6 +815,24 @@ test("retraceFraction is ~1 for a there-and-back", () => {
   assert.ok(retraceFraction(there) > 0.9, retraceFraction(there));
 });
 
+test("retraceFraction is ~0 for a densely-sampled straight line", () => {
+  // The test that matters most. BRouter samples roughly every 18 m, so with 60 m
+  // cells most consecutive points share a cell. Counting those as revisits scored
+  // this exact input 1.000 — ordinary travel read as riding the same road twice.
+  const straight = Array.from({ length: 400 }, (_, i) => [4, 52 + i * 0.0002]); // ~22 m apart
+  assert.ok(retraceFraction(straight) < 0.05, `got ${retraceFraction(straight)}`);
+});
+
+test("retraceFraction barely changes when the same shape is sampled more densely", () => {
+  // A measure of the road ridden must not depend on how finely the router
+  // happened to report it.
+  const ring = (n) => Array.from({ length: n }, (_, i) => {
+    const a = (i / n) * 2 * Math.PI;
+    return [4 + 0.02 * Math.cos(a), 52 + 0.02 * Math.sin(a)];
+  });
+  assert.ok(Math.abs(retraceFraction(ring(80)) - retraceFraction(ring(800))) < 0.1);
+});
+
 test("retraceFraction is ~0 for a clean loop", () => {
   const ring = Array.from({ length: 80 }, (_, i) => {
     const a = (i / 80) * 2 * Math.PI;
@@ -849,14 +867,27 @@ Expected: FAIL — `retraceFraction is not a function`.
 // How much of a ride is covered twice. Two passes on purpose: counting cells
 // first means a there-and-back scores ~1.0 ("all of it is retraced") rather
 // than 0.5 ("half the distance was the second pass").
+//
+// The run-collapsing step is essential, not a nicety. BRouter returns points
+// roughly every 18 m, so with 60 m cells about 92% of consecutive points land
+// in the SAME cell — and counting those as revisits scored a perfectly straight
+// line as 1.000 retraced, and a one-way route as 0.750. Collapsing consecutive
+// same-cell entries first means only a genuine later return to a cell counts:
+// straight line 0.000, one-way route 0.006, there-and-back 0.986.
 function retraceFraction(coords, cellM = 60) {
   if (!coords || coords.length < 2) return 0;
   const degLat = cellM / 111320;
   const degLon = cellM / Math.max(1, 111320 * Math.abs(Math.cos(coords[0][1] * DEG)));
   const key = (c) => `${Math.round(c[1] / degLat)}:${Math.round(c[0] / degLon)}`;
 
+  // Collapse runs: simply travelling through a cell is not revisiting it.
   const counts = new Map();
-  for (const c of coords) counts.set(key(c), (counts.get(key(c)) || 0) + 1);
+  let prevKey = null;
+  for (const c of coords) {
+    const k = key(c);
+    if (k !== prevKey) counts.set(k, (counts.get(k) || 0) + 1);
+    prevKey = k;
+  }
 
   let total = 0, repeated = 0;
   for (let i = 1; i < coords.length; i++) {
