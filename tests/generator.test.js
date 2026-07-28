@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { rankCorridors, chooseTurnaround } = require("../lib.js");
+const { rankCorridors, chooseTurnaround, chooseTurnarounds } = require("../lib.js");
 const { buildCandidateWaypoints, SHAPE_VARIANTS, haversine } = require("../lib.js");
 const { migrateProfilePref } = require("../lib.js");
 
@@ -55,6 +55,43 @@ test("chooseTurnaround tolerates an empty candidate list", () => {
   assert.equal(chooseTurnaround({ start: { lat: 52, lon: 4 }, bearing: 0, candidates: [], wantM: 1e4, escapeM: 0 }), null);
 });
 
+// ---------- chooseTurnarounds ----------
+
+const MULTI_START = { lat: 52.37, lon: 4.895 };
+const MULTI_CANDIDATES = [
+  { name: "too close", lat: 52.39, lon: 4.895 },    // ~2 km — inside the escape zone
+  { name: "second best", lat: 52.47, lon: 4.895 },  // ~11 km
+  { name: "best", lat: 52.49, lon: 4.895 },          // ~13 km, closest to wantM
+  { name: "wrong way", lat: 52.27, lon: 4.895 },     // due south — outside the sector
+  { name: "third best", lat: 52.53, lon: 4.895 },    // ~18 km
+];
+
+test("chooseTurnarounds orders results by distance error, best first", () => {
+  const picks = chooseTurnarounds({ start: MULTI_START, bearing: 0, candidates: MULTI_CANDIDATES, wantM: 13000, escapeM: 3000, limit: 3 });
+  assert.deepEqual(picks.map((p) => p.name), ["best", "second best", "third best"]);
+});
+
+test("chooseTurnarounds respects the limit", () => {
+  const picks = chooseTurnarounds({ start: MULTI_START, bearing: 0, candidates: MULTI_CANDIDATES, wantM: 13000, escapeM: 3000, limit: 1 });
+  assert.equal(picks.length, 1);
+  assert.equal(picks[0].name, "best");
+});
+
+test("chooseTurnarounds still excludes places inside the escape zone and outside the sector", () => {
+  const picks = chooseTurnarounds({ start: MULTI_START, bearing: 0, candidates: MULTI_CANDIDATES, wantM: 13000, escapeM: 3000, limit: 10 });
+  const names = picks.map((p) => p.name);
+  assert.ok(!names.includes("too close"), "inside the escape zone");
+  assert.ok(!names.includes("wrong way"), "outside the sector");
+  assert.equal(names.length, 3);
+});
+
+test("chooseTurnarounds defaults to a single best pick, matching chooseTurnaround", () => {
+  const picks = chooseTurnarounds({ start: MULTI_START, bearing: 0, candidates: MULTI_CANDIDATES, wantM: 13000, escapeM: 3000 });
+  const single = chooseTurnaround({ start: MULTI_START, bearing: 0, candidates: MULTI_CANDIDATES, wantM: 13000, escapeM: 3000 });
+  assert.equal(picks.length, 1);
+  assert.deepEqual(picks[0], single);
+});
+
 const START = { lat: 52.37, lon: 4.895 };
 const EXIT = { lat: 52.33, lon: 4.91 };
 const TURN = { lat: 52.20, lon: 4.95 };
@@ -83,14 +120,24 @@ test("buildCandidateWaypoints bows the two legs to opposite sides", () => {
   assert.ok(haversine(outVia.lat, outVia.lon, retVia.lat, retVia.lon) > 1000);
 });
 
-test("the two shape variants differ in fatness and in which way they bow", () => {
-  assert.equal(SHAPE_VARIANTS.length, 2);
+test("there are three shape variants, differing in fatness and in which way they bow", () => {
+  assert.equal(SHAPE_VARIANTS.length, 3);
   const [lean, fat] = SHAPE_VARIANTS;
   assert.ok(fat.lensFrac > lean.lensFrac);
   assert.equal(lean.side * fat.side, -1);
   const a = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: lean });
   const b = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: fat });
   assert.ok(haversine(a[1].lat, a[1].lon, b[1].lat, b[1].lon) > 500, "variants must give different rides");
+});
+
+test("the third shape variant is fatter still, bowing far enough off-axis to force a distinct return road", () => {
+  const third = SHAPE_VARIANTS[2];
+  assert.ok(third.lensFrac > SHAPE_VARIANTS[1].lensFrac, "fattest of the three");
+  const axis = haversine(START.lat, START.lon, TURN.lat, TURN.lon);
+  const wps = buildCandidateWaypoints({ start: START, turnaround: TURN, variant: third });
+  const outVia = wps[1], retVia = wps[3];
+  assert.ok(haversine(outVia.lat, outVia.lon, retVia.lat, retVia.lon) > axis * 0.32 * 1.5,
+    "the bow must be wide enough to plausibly force separate outbound/return roads");
 });
 
 test("buildCandidateWaypoints keeps the vias out on the way, not back at the pin", () => {

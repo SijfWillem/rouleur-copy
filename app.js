@@ -1511,9 +1511,13 @@ async function probeEscapeCorridors(start, targetM) {
 // Route one candidate and measure it. Returns null if it won't route.
 // The corridor supplies only a bearing and the escape distance that keeps the
 // turnaround beyond town — its exit point is never threaded into the route.
-async function routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints }) {
+// `turnaroundRank` (0 = best, 1 = second-best, ...) lets several shape
+// variants for the same corridor ride out to different destinations instead
+// of all sharing the single best-scoring place.
+async function routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank = 0 }) {
   const escapeM = corridor.analysis.escapeM;
-  const turnaround = chooseTurnaround({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM })
+  const picks = chooseTurnarounds({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM, limit: turnaroundRank + 1 });
+  const turnaround = picks[turnaroundRank] || picks[0]
     || { ...destPoint(start.lat, start.lon, corridor.bearing, wantM), name: null, kind: "attraction" };
   const waypoints = buildCandidateWaypoints({ start, turnaround, variant });
   // "Add scenic cycle detours" — pull the two bow points onto signed cycle
@@ -1604,23 +1608,26 @@ async function generateLoops() {
     toast("No good way out of town from this spot", "error");
     return;
   }
-  // 3. Candidates: the best corridors, two shapes each.
+  // 3. Candidates: the best corridors, three shapes each, spread across the
+  // top two turnarounds so not every shape rides out to the same place.
+  // (variant 0 and 2 use the best-scoring turnaround, variant 1 the runner-up.)
   const plan = [];
   for (const corridor of corridors.slice(0, 3)) {
-    for (const variant of SHAPE_VARIANTS) plan.push({ corridor, variant });
+    SHAPE_VARIANTS.forEach((variant, i) => plan.push({ corridor, variant, turnaroundRank: i % 2 }));
   }
 
   const scored = [];
   for (let i = 0; i < plan.length; i++) {
     if (Date.now() > deadline) { setGen("Taking too long — showing what's ready."); break; }
     setGen(`Plotting ride ${i + 1} of ${plan.length}…`);
-    const { corridor, variant } = plan[i];
+    const { corridor, variant, turnaroundRank } = plan[i];
     // Aim the turnaround so the loop lands on target, then correct once.
-    let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.30);
-    let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
+    const escapeFloorM = corridor.analysis.escapeM || 0;
+    let wantM = Math.max(escapeFloorM + 1000, targetM * 0.30);
+    let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank });
     if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
-      wantM = Math.max(corridor.analysis.escapeM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
-      const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
+      wantM = Math.max(escapeFloorM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
+      const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank });
       if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
     if (candidate) scored.push(candidate);

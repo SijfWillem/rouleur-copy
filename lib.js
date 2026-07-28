@@ -726,27 +726,40 @@ function rankCorridors(probes, targetM) {
     .sort((a, b) => a.escapeCost - b.escapeCost);
 }
 
-// The place to ride out to: in the corridor, past the edge of town, and as
-// close as possible to the distance that makes the loop come out right.
-function chooseTurnaround({ start, bearing, candidates, wantM, escapeM }) {
-  let best = null, bestErr = Infinity;
+// The places worth riding out to: in the corridor, past the edge of town, and
+// ranked by closeness to the distance that makes the loop come out right.
+// Returns up to `limit` candidates, best first — so callers can spread
+// several ride shapes across more than one destination instead of every
+// shape sharing the single best-scoring place.
+function chooseTurnarounds({ start, bearing, candidates, wantM, escapeM, limit = 1 }) {
+  const scored = [];
   for (const c of candidates || []) {
     const d = haversine(start.lat, start.lon, c.lat, c.lon);
     if (d <= (escapeM || 0)) continue;
     const b = bearingFrom(start, c);
     if (Math.abs(((b - bearing + 540) % 360) - 180) > TURNAROUND_SECTOR) continue;
-    const err = Math.abs(d - wantM);
-    if (err < bestErr) { bestErr = err; best = { ...c, d, b }; }
+    scored.push({ ...c, d, b, err: Math.abs(d - wantM) });
   }
-  return best;
+  scored.sort((a, b) => a.err - b.err);
+  return scored.slice(0, limit).map(({ err, ...rest }) => rest);
+}
+
+// Thin wrapper kept for existing callers/tests: just the single best pick.
+function chooseTurnaround(args) {
+  return chooseTurnarounds({ ...args, limit: 1 })[0] || null;
 }
 
 // ---------- Candidate ride geometry ----------
-// Two ride shapes per corridor: one lean and bowing one way, one fatter and
-// bowing the other, so the five presented options aren't all the same ride.
+// Three ride shapes per corridor: lean, fatter, and a third fatter still —
+// so the presented options aren't all the same ride. The third exists because
+// a run's winning candidate at lensFrac 0.12 on a ~12 km axis bows only ~1.4 km
+// off-line, not enough to force the router onto a distinct road for the
+// return leg (measured 47% retrace); 0.32 pushes the bow far enough off-axis
+// that outbound and return can genuinely diverge.
 const SHAPE_VARIANTS = [
   { lensFrac: 0.12, side: 1 },
   { lensFrac: 0.20, side: -1 },
+  { lensFrac: 0.32, side: 1 },
 ];
 
 // A lens-shaped ride out to the turnaround and back on the other side.
@@ -797,7 +810,7 @@ if (typeof module !== "undefined" && module.exports) {
     buildGPXDocument, encodeRoutePayload, decodeRouteHash,
     retraceFraction,
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
-    rankCorridors, chooseTurnaround,
+    rankCorridors, chooseTurnaround, chooseTurnarounds,
     SHAPE_VARIANTS, buildCandidateWaypoints,
     migrateProfilePref,
   };
