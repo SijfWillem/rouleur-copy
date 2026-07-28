@@ -686,6 +686,53 @@ function withinDistanceGate(distance, targetM, tolerance = 0.15) {
   return Math.abs(distance - targetM) / targetM <= tolerance;
 }
 
+// ---------- Escape corridors ----------
+// A traffic light on the way out is worth this much extra detour: it is the
+// stop-start riding, not the distance, that spoils the first few kilometres.
+const LIGHT_COST_M = 400;
+// A second way home is only worth it if it isn't much dearer than the best.
+const SECOND_EXIT_TOLERANCE = 1.5;
+// ...and only if it actually goes somewhere else.
+const SECOND_EXIT_MIN_ANGLE = 45;
+// Half the ride must not be spent escaping and coming back.
+const MAX_ESCAPE_SHARE = 0.5;
+const TURNAROUND_SECTOR = 42; // degrees either side of the corridor bearing
+
+function rankCorridors(probes, targetM) {
+  return (probes || [])
+    .filter((p) => p && p.analysis && p.analysis.escapeM != null)
+    .filter((p) => 2 * p.analysis.escapeM <= MAX_ESCAPE_SHARE * targetM)
+    .map((p) => ({ ...p, escapeCost: p.analysis.escapeM + (p.analysis.lights || 0) * LIGHT_COST_M }))
+    .sort((a, b) => a.escapeCost - b.escapeCost);
+}
+
+function pickSecondExit(ranked) {
+  if (!ranked || ranked.length < 2) return null;
+  const best = ranked[0];
+  const budget = best.escapeCost * SECOND_EXIT_TOLERANCE;
+  for (let i = 1; i < ranked.length; i++) {
+    const c = ranked[i];
+    const apart = Math.abs(((c.bearing - best.bearing + 540) % 360) - 180);
+    if (c.escapeCost <= budget && apart >= SECOND_EXIT_MIN_ANGLE) return c;
+  }
+  return null;
+}
+
+// The place to ride out to: in the corridor, past the edge of town, and as
+// close as possible to the distance that makes the loop come out right.
+function chooseTurnaround({ start, bearing, candidates, wantM, escapeM }) {
+  let best = null, bestErr = Infinity;
+  for (const c of candidates || []) {
+    const d = haversine(start.lat, start.lon, c.lat, c.lon);
+    if (d <= (escapeM || 0)) continue;
+    const b = bearingFrom(start, c);
+    if (Math.abs(((b - bearing + 540) % 360) - 180) > TURNAROUND_SECTOR) continue;
+    const err = Math.abs(d - wantM);
+    if (err < bestErr) { bestErr = err; best = { ...c, d, b }; }
+  }
+  return best;
+}
+
 // Node (tests) only — in a browser `module` is undefined and this is skipped.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -702,5 +749,6 @@ if (typeof module !== "undefined" && module.exports) {
     buildGPXDocument, encodeRoutePayload, decodeRouteHash,
     retraceFraction,
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
+    rankCorridors, pickSecondExit, chooseTurnaround,
   };
 }
