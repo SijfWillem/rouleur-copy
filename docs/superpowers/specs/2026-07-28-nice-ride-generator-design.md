@@ -31,7 +31,10 @@ one 8 km out in the polders.
 2. Minimal stop-start riding: few traffic lights, crossings and give-ways
    anywhere on the ride.
 3. Smooth tarmac. Brick, sett and gravel are actively avoided — road-bike tyres.
-4. Prefer green and waterside roads where the router can tell.
+4. Prefer green and waterside roads where the router can tell, and prefer the
+   signed regional cycle network — measured to be the low-stop asphalt option
+   in the reference area, and the user's named reference ride (De Ronde Hoep)
+   is one.
 5. The five presented options are the five *best* rides, ranked, in any
    direction.
 
@@ -45,9 +48,10 @@ one 8 km out in the polders.
 - Not building a nice-road segment graph and stitching loops from it. Higher
   ceiling, much bigger build — revisit only if scoring proves insufficient.
 - No hill-seeking. The reference riding area is flat; not asked for.
-- Signed cycle networks (knooppunten / LF routes) are not used as a backbone.
-  They route through towns and onto shared brick paths, which is the opposite
-  of fast road riding. The existing "scenic cycle detours" opt-in is unchanged.
+- Not explicitly routing knooppunt-to-knooppunt as a backbone. The profile
+  *prefers* the signed network (measured below — it is the low-stop asphalt
+  option here), but chaining specific junctions stays the existing "scenic
+  cycle detours" opt-in.
 
 ## Evidence
 
@@ -64,6 +68,32 @@ One extra kilometre and two minutes buys one traffic light instead of seven,
 a third of the crossings, and 28% of the ride on open country road instead of
 none. Note that the profile currently labelled "Quiet country roads" is the
 *worst* option for stop-start riding.
+
+### Signed cycle routes are a feature, not a problem
+
+The user named **De Ronde Hoep** as their reference for a nice ride. It is a
+signed regional route: 58 `rcn` knooppunten relations run through that polder.
+The 871 ways carrying them are **465 asphalt vs 128 brick and only 2 gravel**,
+and **458 of 871 are car-free** (`highway=cycleway` or `motor_vehicle=no`).
+
+Amsterdam centre → the polder (4.9150, 52.2750), same tuned profile, cycle-route
+preference toggled:
+
+| | km | lights | nodeCost | asphalt | brick | cycleway | rural 60/80 |
+|---|---|---|---|---|---|---|---|
+| `stick_to_cycleroutes=true` | 15.3 | **1** | **20** | 57% | 16% | 18% | 28% |
+| `ignore_cycleroutes=true` | 15.5 | **15** | **300** | 57% | 23% | 54% | 12% |
+
+So the profile **prefers signed routes** (`stick_to_cycleroutes = true`,
+`ignore_cycleroutes = false`). The surface costs still reject the ~16% brick
+stretches, which is the right division of labour: route membership doesn't
+decide quality, surface and stops do.
+
+Note the trap in the last two columns. Ignoring signed routes yields *more*
+`highway=cycleway` (54% vs 18%) — but the urban-sidepath kind that halts at
+every junction, hence 15 lights. "Is it a cycleway" says nothing on its own;
+"is it lit / 30 km/h / brick" is what separates an urban sidepath from a polder
+lane.
 
 Two assumptions were tested and **disproven**:
 
@@ -140,7 +170,8 @@ directly is a supported way to run this app.
 
 - `consider_town`, `consider_traffic`, `consider_noise` → true
 - `consider_forest`, `consider_river` → true
-- `stick_to_cycleroutes` → false
+- `stick_to_cycleroutes` → **true**, `ignore_cycleroutes` → false (measured: 1
+  traffic light instead of 15 — see evidence above)
 - `processUnusedTags` → true, plus `dummyUsage` assignments referencing
   `estimated_forest_class`, `estimated_river_class`, `estimated_noise_class`,
   `estimated_traffic_class` so they are reported in `WayTags`
@@ -183,8 +214,19 @@ missing those tags contribute 0.
 `highway` in {`residential`, `living_street`, `service`}, or `surface` in
 {`paving_stones`, `sett`, `cobblestone`}.
 
-`open` is true when not `urbanish` and `highway` in {`unclassified`,
-`tertiary`, `secondary`} — `primary` and `trunk` are excluded as busy.
+`open` is true when **not** `urbanish` **and** either:
+
+- `highway` in {`unclassified`, `tertiary`, `secondary`} — `primary`/`trunk`
+  excluded as busy; or
+- `highway` in {`cycleway`, `path`} **and** `surface` in {`asphalt`,
+  `concrete`, `concrete:plates`} — the car-free asphalt polder lanes, which are
+  the best road-bike surface in the reference area (18% of the winning route).
+
+The `urbanish` test is what keeps this honest: an urban sidepath is normally
+`lit=yes` or alongside a 30 zone or brick-surfaced, so it fails the first
+condition. Measurement showed `highway=cycleway` alone is worthless as a
+quality signal — the *worse* route had 54% cycleway against the better one's
+18%.
 
 ### Scoring
 
@@ -252,7 +294,8 @@ to their `messages` arrays in `tests/fixtures/`:
 - `scoreRide(tuned) > scoreRide(fastbike) > scoreRide(lowtraffic)`
 - `retraceFraction`: ≈1.0 on an out-and-back, ≈0 on a clean loop
 - `classifyWay`: brick street → `urbanish` + `rough`; 60 km/h unclassified
-  asphalt → `open` + `smooth`; empty tags → all false/unknown
+  asphalt → `open` + `smooth`; unlit asphalt cycleway → `open`; **lit** asphalt
+  cycleway → not `open` (urban sidepath); empty tags → all false/unknown
 - Edge cases: empty `messages`, response with no `NodeTags` values, response
   without the `estimated_*` columns (scenery → 0, no crash)
 
