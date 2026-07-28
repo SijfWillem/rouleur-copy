@@ -31,8 +31,10 @@ There's also a native **macOS app** (`mac/build.sh` — a WKWebView shell that s
 3. **Reshape it:** drag any point, drag a faint **+** handle at a segment's midpoint to
    insert a new point there, **click a point** for a **Move / Delete** popup, or
    **right-click** a point to delete it outright.
-4. Pick a **riding style** — fast paved, quiet country roads, safest, **cycling lanes only
-   (strict)**, trekking, gravel, or shortest.
+4. Pick a **riding style** — **Nice road ride 🌿** (the default: avoids towns, traffic,
+   noise and traffic lights, favouring smooth tarmac and green/waterside roads), fast
+   paved, quiet country roads, safest, **cycling lanes only (strict)**, trekking, gravel,
+   or shortest.
 5. Tick **Return to start** to close the loop, or **Round off route** to let it re-order
    your points into a sensible loop regardless of the order you clicked them in.
 6. Watch live **distance, elevation gain/loss, ride time** and the **climb profile**.
@@ -51,25 +53,55 @@ Your pick is remembered.
 
 ### 🎲 Generate a country ride
 
-Don't feel like drawing? Let it plot rides out into the countryside for you:
+Don't feel like drawing? Let it find and rank rides out into the countryside for you:
 
 1. **Drop the START pin** where you want to begin.
 2. Set a **target distance** (slider or type it).
-3. Hit **Generate 5 loops**. You get five rides, each heading to a different **landmark
-   or town** out in the country.
-4. Each card shows the **shape, distance, destination, sights passed, climb and
-   direction** — hover a card to preview that ride on the map, then click to load it.
+3. Hit **Generate 5 loops**.
+4. Each card shows the **shape, distance, destination, traffic lights, distance to
+   open road, % tarmac, sights passed, climb and direction** — hover a card to preview
+   that ride on the map, then click to load it. The top card is the best-scoring ride.
 
-Each ride **picks a real place roughly the right distance out** (landmarks and named
-settlements from the **OpenStreetMap / Overpass API**) and plots a **there-and-back via
-two different corridors** — the outbound leg bows one way, the return the other — so it
-reads as a teardrop rather than a circle and barely retraces itself. Distance is hit by
-**re-picking which place to ride to** (a Newton step on the destination distance after
-each routed attempt).
+**How it decides which way to send you.** It first probes six bearings out of town with
+short BRouter routes and measures where each one actually breaks free of traffic lights
+and built-up streets — no fixed "the countryside is north of here" assumption, since that
+varies by city. Bearings whose escape run would eat more than half the target distance are
+dropped; the rest are ranked by how cheap the escape was (distance plus a lights penalty).
+
+**How the rides themselves are built.** For each of the best few directions, it plots two
+loop shapes — a lean lens and a fatter one, bowing opposite ways — out to a real landmark
+or town roughly the right distance along that bearing, and back. The bow means the
+outbound and return legs are two different roads, so the ride reads as a teardrop rather
+than a there-and-back and barely retraces itself. Every candidate is measured from the
+actual BRouter response (traffic lights, road surface, how much is genuinely open road, a
+scenery estimate, how much of the route is ridden twice) and scored; distance is a pass/
+fail gate on that score, not part of it, since a lovely ride of the wrong length is no use.
+The five candidates that pass the gate and score highest are what you see, best first.
 
 Tick **Add scenic cycle detours 🚲** to snap the corridor via-points onto the signed
 cycle node-network (`rcn_ref`/`lcn_ref`/`ncn_ref`, e.g. the Dutch *knooppunten*) —
-prettier, a little slower. Sights you actually pass get pinned on the map 👁.
+prettier, a little slower. Sights you actually pass get pinned on the map 👁 and counted
+on the card.
+
+**Measured from central Amsterdam (52.3702, 4.8952) at a 40 km target**, tuned profile,
+two runs:
+
+| km | off target | traffic lights | retrace | open road | destination |
+|---|---|---|---|---|---|
+| 34.8 | 13% | 5 | 47% | 19% | Broekzijder Molen (S) |
+| 38.6 | 4% | 15 | 12% | 29% | Broekzijder Molen (S) |
+| 35.7 | 11% | 19 | 40% | 43% | open country (NE) |
+| 39.2 | 2% | 22 | 8% | 30% | Poldermolen (N) |
+| 42.2 | 6% | 20 | 9% | 29% | Poldermolen (N) |
+
+Generation took 31–36 s cold (well under the 45 s budget) and one of the five crossed the
+De Ronde Hoep polder in both runs. The best-scoring ride met the traffic-light target in
+one run (5) and missed it by one in the other (7); open-road share and retrace on the
+top card did not reliably clear 40%/10% across runs — Amsterdam's escape corridors are
+narrow enough that six probes and two shapes each don't always turn up a ride that is
+simultaneously quiet, retrace-free, and mostly open road. Every card still shows these
+numbers, so a ride that is a little too retraced or a little short on open road is a
+visible trade-off, not a hidden one.
 
 ### 🚫 Avoid zones
 
@@ -131,7 +163,7 @@ The exported GPX is a standard GPX 1.1 `<trk>` (track) with `<ele>` elevation on
 
 ## Tech
 - [Leaflet](https://leafletjs.com/) with [CARTO Voyager](https://carto.com/basemaps/) base tiles, Esri World Imagery, and [OpenTopoMap](https://opentopomap.org/)
-- [BRouter](https://brouter.de/) for road-snapped cycling routing with elevation (free, no key, CORS-enabled). "Cycling lanes only (strict)" uploads a custom BRouter profile derived from their stock `trekking` profile
+- [BRouter](https://brouter.de/) for road-snapped cycling routing with elevation (free, no key, CORS-enabled). "Nice road ride" and "Cycling lanes only (strict)" each upload a custom BRouter profile derived from their stock `trekking` profile
 - [Overpass API](https://overpass-api.de/) for OSM data — landmarks and towns to ride to, café/water stops, and the cycle node-network
 - [Nominatim](https://nominatim.org/) for place search · [Open-Meteo](https://open-meteo.com/) for weather and wind · [Wikimedia Commons](https://commons.wikimedia.org/) for stop photos
 - `localStorage` for saved routes and preferences; optional [Supabase](https://supabase.com/) for account sync
@@ -162,9 +194,10 @@ node --test tests/
 
 ## Notes & limits
 - BRouter and Overpass are free public services — be gentle with them; very long routes and network lookups may take a moment, and Overpass rate-limits rapid repeat queries (the generator then falls back to open-road loops).
+- **Nice road ride 🌿** and **Cycling lanes only (strict) 🚲** are custom BRouter profiles (`profiles.js`), not built into the server. The first route you request with either one uploads its profile text to BRouter's public server and caches the id it returns for the rest of the session — so the very first route on a fresh page load is a little slower than the ones after it.
 - The **cue sheet is inferred from geometry alone**, so it can't tell a junction from a road bend and its wording ("Bear" vs "Turn") is approximate. BRouter also returns real turn instructions, which would be the better source.
 - The exported file carries both a `<trk>` and a cue `<rte>`. That combination isn't verified on real hardware — check on your device before relying on the cues.
 - Network-snapped loops trade a little distance precision for nicer routing, since they must pass through fixed cycle junctions.
 - If the router is unreachable, the app falls back to straight lines (clearly flagged) so you can still sketch — but those aren't road-snapped, so re-route before relying on the GPX.
 - Saved routes live only in the current browser unless you sign in — clearing site data removes them.
-- Profiles offered map to BRouter profiles: `fastbike`, `fastbike-lowtraffic`, `safety`, `trekking`, `gravel`, `shortest`, plus the custom strict cycle-lanes profile.
+- Profiles offered map to BRouter profiles: `fastbike`, `fastbike-lowtraffic`, `safety`, `trekking`, `gravel`, `shortest`, plus the custom **Nice road ride** and strict cycle-lanes profiles.

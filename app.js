@@ -1587,6 +1587,17 @@ async function generateLoops() {
   ]);
   const places = placeData.places;
   const networkPoints = placeData.networkPoints;
+  // The probing + Overpass phase alone can eat the whole budget on a slow
+  // connection. Left unchecked, the candidate loop below breaks on its first
+  // iteration and the rider gets the same generic "couldn't plot rides here"
+  // as a genuinely hopeless start point — a timeout misreported as a routing
+  // failure. Give it its own honest message instead.
+  if (Date.now() > deadline) {
+    finish();
+    setGen("Ran out of time reaching BRouter/Overpass — check your connection and try again.", true);
+    toast("Timed out before any ride could be plotted", "error");
+    return;
+  }
   if (corridors.length < 2) {
     finish();
     setGen("Couldn't find a clear way out of town from here — try moving the START pin, or a longer distance.", true);
@@ -1605,7 +1616,7 @@ async function generateLoops() {
     setGen(`Plotting ride ${i + 1} of ${plan.length}…`);
     const { corridor, variant } = plan[i];
     // Aim the turnaround so the loop lands on target, then correct once.
-    let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.34);
+    let wantM = Math.max(corridor.analysis.escapeM + 1000, targetM * 0.30);
     let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints });
     if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
       wantM = Math.max(corridor.analysis.escapeM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
@@ -1674,6 +1685,7 @@ function renderOptionCard(opt, i) {
   const a = opt.analysis || {};
   const lights = a.lights || 0;
   const escape = a.escapeM == null ? "stays urban" : `${(a.escapeM / 1000).toFixed(1)} km to open road`;
+  const sights = (opt.sights || []).length;
   const card = document.createElement("button");
   card.className = "route-card" + (i === 0 ? " route-best" : "");
   card.dataset.idx = String(i);
@@ -1682,7 +1694,7 @@ function renderOptionCard(opt, i) {
     <div class="route-meta">
       <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km${i === 0 ? '<span class="route-badge">best</span>' : ""}</span>
       <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${escapeHTML(opt.town || "open country")}</span> · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
-      <span class="route-facts">🚦 ${lights} · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac</span>
+      <span class="route-facts">🚦 ${lights} · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac${sights ? ` · 👁 ${sights}` : ""}</span>
     </div>`;
   card.addEventListener("click", () => selectOption(i));
   card.addEventListener("mouseenter", () => showPreview(opt));

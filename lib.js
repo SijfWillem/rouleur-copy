@@ -662,7 +662,11 @@ const ESCAPE_FULL_M = 8000;      // escaping in 0 m scores full marks, 8 km scor
 // Traffic lights per km at which the stops score hits zero. Measured on the
 // reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic 1.35/km.
 // Deliberately NOT BRouter's nodeCost, which each profile prices differently.
-const STOPS_FULL_PER_KM = 1.0;
+// Calibrated at Task 12: at 1.0, an 18-light/44km ride (0.41/km) still kept 60%
+// of the stops points and outscored a 7-light ride. A pleasant country ride
+// measures 0.05-0.16 lights/km, so 0.4 is the value that actually zeroes out
+// a genuinely stop-start route while still giving credit at the low end.
+const STOPS_FULL_PER_KM = 0.4;
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
