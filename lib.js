@@ -665,23 +665,35 @@ function retraceFraction(coords, cellM = 60) {
 // ---------- Ride scoring ----------
 // Weights are a deliberate statement of what "nice" means for a road bike:
 // getting out of town and not stopping matter most. Tune here, in one place.
-const SCORE_WEIGHTS = { escape: 30, stops: 25, tarmac: 20, openRoad: 15, scenery: 10, retrace: 15 };
+// escapeM is a reported fact, not a gate (see rankCorridors) — it can favour
+// an arterial blast out of town over a pleasant ride (measured: an arterial
+// scores 12.79 escape points against a tuned profile's 6.27), so it carries
+// the smallest weight of the positive components rather than the largest.
+// The freed points went to openRoad and retrace, the two components the
+// acceptance criteria actually measure (>=40% open, <=10% retrace).
+// Total of the positive components: 15+25+20+22+10 = 92; retrace is a
+// separate 23-point penalty, not a slice of the same 100.
+const SCORE_WEIGHTS = { escape: 15, stops: 25, tarmac: 20, openRoad: 22, scenery: 10, retrace: 23 };
 const ESCAPE_FULL_M = 8000;      // escaping in 0 m scores full marks, 8 km scores none
-// Traffic lights per km at which the stops score hits zero. Measured on the
-// reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic 1.35/km.
-// Deliberately NOT BRouter's nodeCost, which each profile prices differently.
-// Calibrated at Task 12: at 1.0, an 18-light/44km ride (0.41/km) still kept 60%
-// of the stops points and outscored a 7-light ride. A pleasant country ride
-// measures 0.05-0.16 lights/km, so 0.4 is the value that actually zeroes out
-// a genuinely stop-start route while still giving credit at the low end.
-const STOPS_FULL_PER_KM = 0.4;
+// Traffic lights per km at which the stops score hits half marks. Measured on
+// the reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic
+// 1.35/km. Deliberately NOT BRouter's nodeCost, which each profile prices
+// differently.
+// A linear clamp01(1 - stopsPerKm/FULL) saturates at zero above FULL, so
+// every candidate past that point scores identically on the feature's
+// headline metric — a 17-light and a 26-light ride are indistinguishable.
+// 1 / (1 + stopsPerKm/HALF) never flattens: it always keeps a gradient
+// toward fewer lights, however bad the ride already is. A pleasant country
+// ride measures 0.05-0.16 lights/km, so 0.15 is the point where the term
+// gives up exactly half its marks.
+const STOPS_HALF_PER_KM = 0.15;
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 function scoreRide({ analysis, retrace = 0 }) {
   const parts = {
     escape: SCORE_WEIGHTS.escape * (analysis.escapeM == null ? 0 : clamp01(1 - analysis.escapeM / ESCAPE_FULL_M)),
-    stops: SCORE_WEIGHTS.stops * clamp01(1 - (analysis.stopsPerKm || 0) / STOPS_FULL_PER_KM),
+    stops: SCORE_WEIGHTS.stops * (1 / (1 + (analysis.stopsPerKm || 0) / STOPS_HALF_PER_KM)),
     tarmac: SCORE_WEIGHTS.tarmac * clamp01((analysis.smoothFrac || 0) - 0.5 * (analysis.roughFrac || 0) - 1.5 * (analysis.unpavedFrac || 0)),
     openRoad: SCORE_WEIGHTS.openRoad * clamp01(analysis.openFrac || 0),
     scenery: SCORE_WEIGHTS.scenery * clamp01(analysis.scenery || 0),

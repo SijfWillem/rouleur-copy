@@ -311,7 +311,7 @@ test("scoreRide penalises retracing", () => {
   assert.equal(clean - doubled, SCORE_WEIGHTS.retrace);
 });
 
-test("scoreRide never returns a component outside its weight", () => {
+test("scoreRide never returns a component outside its weight (upper clamp)", () => {
   const analysis = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
     escapeM: 0, exitPoint: { lat: 52, lon: 4 }, openFrac: 5, smoothFrac: 5,
     roughFrac: 0, unpavedFrac: 0, scenery: 5 };
@@ -321,13 +321,51 @@ test("scoreRide never returns a component outside its weight", () => {
   assert.equal(parts.tarmac, SCORE_WEIGHTS.tarmac);
 });
 
+test("scoreRide never returns a component below zero (lower clamp)", () => {
+  // Deliberately out-of-range surface fractions (as if double-counted) that
+  // would drive tarmac negative under the raw formula; openFrac negative too.
+  const analysis = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    escapeM: 0, exitPoint: { lat: 52, lon: 4 }, openFrac: -5, smoothFrac: 0,
+    roughFrac: 5, unpavedFrac: 5, scenery: -5 };
+  const { parts } = scoreRide({ analysis, retrace: 0 });
+  assert.equal(parts.openRoad, 0);
+  assert.equal(parts.scenery, 0);
+  assert.equal(parts.tarmac, 0);
+});
+
 test("scoreRide's stops component uses counted stops, not BRouter's nodeCost", () => {
   // nodeCost is priced by whichever profile ran; stopsPerKm is comparable.
   const base = { totalM: 10000, lights: 0, crossings: 0, nodeCost: 9999, nodeCostPerKm: 999,
     stopsPerKm: 0, escapeM: 0, exitPoint: null, openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0 };
   assert.equal(scoreRide({ analysis: base, retrace: 0 }).parts.stops, SCORE_WEIGHTS.stops);
+  // The curve is saturating, not clamped to zero: it always keeps a gradient.
   const stoppy = scoreRide({ analysis: { ...base, stopsPerKm: 1.0 }, retrace: 0 });
-  assert.equal(stoppy.parts.stops, 0);
+  const expected = SCORE_WEIGHTS.stops * (1 / (1 + 1.0 / 0.15));
+  assert.ok(Math.abs(stoppy.parts.stops - expected) < 1e-9, stoppy.parts.stops);
+  assert.ok(stoppy.parts.stops > 0, "even a very stoppy ride keeps some gradient");
+  assert.ok(stoppy.parts.stops < SCORE_WEIGHTS.stops * 0.2, "but it is a small fraction of full marks");
+});
+
+test("scoreRide: stops term keeps discriminating well past the old 0.4/km saturation point", () => {
+  // The old clamp01(1 - stopsPerKm/0.4) scored EVERY candidate above 0.4/km as
+  // exactly 0 — a 17-light and a 26-light ride on a similar-length ride were
+  // indistinguishable on the feature's headline metric. The new curve must not
+  // do that: two rides above the old cutoff must still score differently.
+  const base = { totalM: 43000, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    escapeM: 0, exitPoint: null, openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0 };
+  const per = (km) => scoreRide({ analysis: { ...base, stopsPerKm: km }, retrace: 0 }).parts.stops;
+  assert.ok(per(17 / 43) > per(26 / 43), "a 17-light ride must still beat a 26-light one on stops");
+});
+
+test("scoreRide: a 7-light 43 km ride still outscores an 18-light 44 km ride", () => {
+  // The original inversion this feature was built to fix, re-verified against
+  // the new curve: everything else held equal, fewer lights must win overall.
+  const base = { totalM: 0, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0,
+    escapeM: 3000, exitPoint: { lat: 52, lon: 4 }, openFrac: 0.3, smoothFrac: 0.8,
+    roughFrac: 0.1, unpavedFrac: 0.1, scenery: 0.2 };
+  const quiet = scoreRide({ analysis: { ...base, stopsPerKm: 7 / 43 }, retrace: 0.1 }).score;
+  const stoppy = scoreRide({ analysis: { ...base, stopsPerKm: 18 / 44 }, retrace: 0.1 }).score;
+  assert.ok(quiet > stoppy, `7-light ${quiet} > 18-light ${stoppy}`);
 });
 
 test("scoreRide punishes gravel harder than brick", () => {
