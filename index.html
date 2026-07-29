@@ -59,62 +59,27 @@
 
       <div class="account-bar" id="accountBar"></div>
 
-      <section class="panel search-panel">
-        <div class="panel-head"><span class="step">1</span> Set your start</div>
+      <!-- Where you're starting from. Not a numbered step: the START pin
+           already defaults to your last position, so most rides never touch
+           this — it's a utility, and the two real paths are numbered below. -->
+      <div class="startbar">
         <div class="search-row">
           <input id="search" type="text" placeholder="Jump to a place…" aria-label="Search for a place" />
           <button id="searchBtn" aria-label="Search" title="Search">🔍</button>
+          <button id="locateBtn" class="ghost" aria-label="Center on my location" title="Center on my location">📍</button>
         </div>
-        <button id="locateBtn" class="ghost">📍 Center on my location</button>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head"><span class="step">2</span> Build your ride</div>
-        <label class="field">
-          <span>Route name</span>
-          <input id="routeName" type="text" placeholder="Sunday spin" value="My road ride" />
-        </label>
-
-        <label class="field">
-          <span>Riding style</span>
-          <select id="profile">
-            <option value="niceroad">Nice road ride 🌿</option>
-            <option value="fastbike">Fast paved roads</option>
-            <option value="fastbike-lowtraffic">Quiet country roads</option>
-            <option value="safety">Safest / calmest</option>
-            <option value="cyclelanes">Cycling lanes only (strict) 🚲</option>
-            <option value="trekking">Trekking / mixed</option>
-            <option value="gravel">Gravel</option>
-            <option value="shortest">Shortest</option>
-          </select>
-        </label>
-
-        <label class="checkbox">
-          <input id="loop" type="checkbox" />
-          <span>Return to start (close the loop) ↻</span>
-        </label>
-        <label class="checkbox">
-          <input id="autoOrder" type="checkbox" />
-          <span>Round off route 🔀 <span class="muted">(auto-arrange points, ignore click order)</span></span>
-        </label>
-        <p class="hint">Drag the <strong>START</strong> pin to set your start · <strong>click the map</strong> to add route points · drag any point to reshape · right-click to delete.</p>
-      </section>
+      </div>
 
       <section class="panel gen-panel">
-        <div class="panel-head"><span class="step alt">or</span> Generate a country ride</div>
-        <p class="hint">Drop the <strong>START</strong> pin where you want to begin (click the map or drag it), set a distance, and I'll plot <strong>nice loops</strong> out past the edge of town and back — quiet roads, fewer traffic lights, more open country. Sights you pass are pinned on the map 👁.</p>
-
-        <label class="checkbox">
-          <input id="useNetwork" type="checkbox" />
-          <span>Add scenic cycle detours 🚲 <span class="muted">(prettier, a bit slower)</span></span>
-        </label>
+        <div class="panel-head"><span class="step">1</span> Generate a ride</div>
+        <p class="hint">Nice loops out past the edge of town and back — quiet roads, fewer lights, more open country.</p>
 
         <label class="field">
           <span>Target distance — <strong id="genDistLabel">40 km</strong></span>
           <input id="genSlider" type="range" min="15" max="150" step="5" value="40" />
         </label>
         <div class="gen-row">
-          <input id="genDist" type="number" min="15" max="300" step="1" value="40" />
+          <input id="genDist" type="number" min="15" max="300" step="1" value="40" aria-label="Target distance in km" />
           <span class="unit">km</span>
           <button id="genBtn" class="go">
             <svg class="wheel" viewBox="0 0 40 40" aria-hidden="true">
@@ -134,12 +99,52 @@
             <span class="go-label">Generate 5 loops</span>
           </button>
         </div>
+
+        <!-- Riding style lives here rather than under "Pin it yourself":
+             it shapes generated rides as much as drawn ones, and burying it
+             below the generator would hide the control that decides what you
+             get. It still applies to both. -->
+        <label class="field">
+          <span>Riding style</span>
+          <select id="profile">
+            <option value="niceroad">Nice road ride 🌿</option>
+            <option value="fastbike">Fast paved roads</option>
+            <option value="fastbike-lowtraffic">Quiet country roads</option>
+            <option value="safety">Safest / calmest</option>
+            <option value="cyclelanes">Cycling lanes only (strict) 🚲</option>
+            <option value="trekking">Trekking / mixed</option>
+            <option value="gravel">Gravel</option>
+            <option value="shortest">Shortest</option>
+          </select>
+        </label>
+        <label class="checkbox">
+          <input id="useNetwork" type="checkbox" />
+          <span>Add scenic cycle detours 🚲 <span class="muted">(prettier, a bit slower)</span></span>
+        </label>
+
         <p id="genStatus" class="status"></p>
         <div id="genResults" class="gen-results"></div>
       </section>
 
-      <section class="panel import-panel">
-        <button id="importBtn" class="ghost">📂 Or import an existing GPX file</button>
+      <section class="panel">
+        <div class="panel-head"><span class="step">2</span> Pin it yourself</div>
+        <p class="hint"><strong>Click the map</strong> to add points · drag to reshape · right-click to delete.</p>
+
+        <label class="field">
+          <span>Route name</span>
+          <input id="routeName" type="text" placeholder="Sunday spin" value="My road ride" />
+        </label>
+
+        <label class="checkbox">
+          <input id="loop" type="checkbox" />
+          <span>Return to start (close the loop) ↻</span>
+        </label>
+        <label class="checkbox">
+          <input id="autoOrder" type="checkbox" />
+          <span>Round off route 🔀 <span class="muted">(auto-arrange points)</span></span>
+        </label>
+
+        <button id="importBtn" class="ghost">📂 Import an existing GPX file</button>
         <input id="importFile" type="file" accept=".gpx,application/gpx+xml" hidden />
       </section>
 
