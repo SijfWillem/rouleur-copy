@@ -104,7 +104,7 @@ const el = {
   distance: $("statDistance"), gain: $("statGain"), loss: $("statLoss"), points: $("statPoints"),
   elevation: $("elevation"), elevHint: $("elevHint"), elevOverlay: $("elevOverlay"),
   elevChart: $("elevChart"), elevCursor: $("elevCursor"), elevTip: $("elevTip"), toasts: $("toasts"),
-  export: $("exportBtn"), share: $("shareBtn"),
+  export: $("exportBtn"), share: $("shareBtn"), maps: $("mapsBtn"),
   status: $("status"), spinner: $("spinner"),
   genDist: $("genDist"), genSlider: $("genSlider"), genDistLabel: $("genDistLabel"),
   genBtn: $("genBtn"), genStatus: $("genStatus"), genResults: $("genResults"),
@@ -133,6 +133,7 @@ let genOptions = [];      // generated loop options for the current run
 function setRouteAvailable(on) {
   el.export.disabled = !on;
   el.share.disabled = !on;
+  el.maps.disabled = !on;
   const s = document.getElementById("mapSave");
   if (s) s.disabled = !on;
 }
@@ -2175,6 +2176,19 @@ async function shareRoute() {
   }
 }
 
+// Hand the ride to Google Maps as an approximation. Not a route export: Maps
+// URLs carry three intermediate waypoints on a phone and Google re-routes
+// between them by its own preferences, which tend to be the direct, busy roads
+// this app avoids. Useful for eyeballing where a ride goes, and for navigating
+// to the start. The toast says so, because a link that silently shows a
+// different ride than the one you planned is worse than no link.
+function openMapsOverview() {
+  const url = googleMapsDirUrl(state.routeCoords);
+  if (!url) { toast("Build a route first", "error"); return; }
+  window.open(url, "_blank", "noopener");
+  toast("Opened a rough overview — Google re-routes between 5 points. Export GPX for the real ride.", "info");
+}
+
 // On load, check for a #r=<data> share link and rebuild that route. Unlike
 // applyLoadedRoute (which takes a ready-made polyline), a share link only
 // carries waypoints — so this re-routes through BRouter to reconstruct it.
@@ -2697,6 +2711,7 @@ function syncGenDist(value) {
 function bind() {
   el.export.addEventListener("click", exportGPX);
   el.share.addEventListener("click", shareRoute);
+  el.maps.addEventListener("click", openMapsOverview);
   el.importBtn.addEventListener("click", () => el.importFile.click());
   el.importFile.addEventListener("change", () => {
     const file = el.importFile.files[0];

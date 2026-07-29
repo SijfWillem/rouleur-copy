@@ -875,6 +875,77 @@ function chooseTurnaround(args) {
   return chooseTurnarounds({ ...args, limit: 1 })[0] || null;
 }
 
+// ---------- Google Maps hand-off ----------
+// A Maps URL cannot carry a real ride. Google's documented cap is three
+// intermediate waypoints on mobile browsers (nine elsewhere), and this exists
+// for phones, so three is the budget — Google then re-routes between those five
+// points by its own preferences, which are usually the direct, busy roads this
+// app is built to avoid. Treat the result as "roughly where the ride goes",
+// never as the ride: the GPX export and the #r= share link are the lossless
+// paths. Callers must say so in the UI.
+const GMAPS_MAX_WAYPOINTS = 3;
+const GMAPS_URL_LIMIT = 2048; // Google's documented per-request maximum
+
+// About a metre of precision; more just eats the URL budget.
+const gmapsCoord = (lat, lon) =>
+  `${Math.round(lat * 1e5) / 1e5},${Math.round(lon * 1e5) / 1e5}`;
+
+// `n` interior points spaced evenly by distance along the route.
+//
+// Deliberately not simplifyToWaypoints: with only three points to spend, what
+// matters is that they are spread right around the ride, not that they sit on
+// its sharpest corners. Shape simplifiers also degenerate on a loop, where the
+// first and last point coincide and there is no baseline to measure deviation
+// from — the risk being three points bunched on one side, which would describe
+// a there-and-back rather than a loop.
+function evenlySpacedPoints(coords, n) {
+  if (!coords || coords.length < 3 || !(n >= 1)) return [];
+  const cum = [0];
+  for (let i = 1; i < coords.length; i++) {
+    cum.push(cum[i - 1] + haversine(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0]));
+  }
+  const total = cum[cum.length - 1];
+  if (!(total > 0)) return [];
+
+  const want = Math.min(Math.floor(n), coords.length - 2);
+  const out = [], used = new Set();
+  for (let k = 1; k <= want; k++) {
+    const target = (total * k) / (want + 1);
+    let idx = 1, best = Infinity;
+    // Interior only: the endpoints are already origin and destination.
+    for (let i = 1; i < coords.length - 1; i++) {
+      const d = Math.abs(cum[i] - target);
+      if (d < best) { best = d; idx = i; }
+    }
+    if (used.has(idx)) continue;
+    used.add(idx);
+    out.push({ lat: coords[idx][1], lon: coords[idx][0] });
+  }
+  return out;
+}
+
+// A Google Maps directions link approximating `coords`, or null if there is no
+// route. A loop comes back with origin === destination, which Maps handles.
+function googleMapsDirUrl(coords, { maxWaypoints = GMAPS_MAX_WAYPOINTS } = {}) {
+  if (!coords || coords.length < 2) return null;
+  const first = coords[0], last = coords[coords.length - 1];
+  const params = [
+    "api=1",
+    `origin=${gmapsCoord(first[1], first[0])}`,
+    `destination=${gmapsCoord(last[1], last[0])}`,
+  ];
+  const via = evenlySpacedPoints(coords, maxWaypoints);
+  if (via.length) {
+    // Encoded pipe: a raw one in a query string is not portable.
+    params.push(`waypoints=${via.map((p) => gmapsCoord(p.lat, p.lon)).join("%7C")}`);
+  }
+  params.push("travelmode=bicycling");
+  const url = `https://www.google.com/maps/dir/?${params.join("&")}`;
+  // Five rounded coordinates is ~130 characters, so this is a guard rather than
+  // an expected path — but a silently truncated URL would be worse.
+  return url.length <= GMAPS_URL_LIMIT ? url : null;
+}
+
 // ---------- Cached Overpass answers ----------
 // Landmarks, towns and cycle-network junctions are the generator's single
 // biggest cost: measured at ~29 s of a 45 s budget, for data that is identical
@@ -1024,6 +1095,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankCorridors, chooseTurnaround, chooseTurnarounds,
     SHAPE_VARIANTS, buildCandidateWaypoints, buildCandidatePlan,
     OVERPASS_TTL_MS, geoCacheKey, cachedPayload, putCacheEntry,
+    GMAPS_MAX_WAYPOINTS, evenlySpacedPoints, googleMapsDirUrl,
     runInBatches,
     migrateProfilePref,
   };
