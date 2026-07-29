@@ -144,7 +144,15 @@ assign footaccess =
 
 assign accesspenalty =
        if bikeaccess then 0
-       else if footaccess then 4
+       # Stock trekking prices every foot-access way at 4, which lets BRouter
+       # route straight through a footway tagged bicycle=no whenever it saves a
+       # detour. Measured on one generated 41.5 km ride: 716 m of bicycle=no
+       # footway plus 380 m of untagged voetpad. That is not a slow route, it is
+       # one you are not allowed to ride. Pushing stays cheap where OSM
+       # explicitly says you may (bicycle=dismount); everything else foot-only
+       # becomes a last resort rather than a shortcut.
+       else if bicycle=dismount then 4
+       else if footaccess then 300
        else if any_cycleroute then 15
        else if bicycle=use_sidepath then 25
        else 10000
@@ -480,7 +488,15 @@ assign footaccess =
 
 assign accesspenalty =
        if bikeaccess then 0
-       else if footaccess then 4
+       # Stock trekking prices every foot-access way at 4, which lets BRouter
+       # route straight through a footway tagged bicycle=no whenever it saves a
+       # detour. Measured on one generated 41.5 km ride: 716 m of bicycle=no
+       # footway plus 380 m of untagged voetpad. That is not a slow route, it is
+       # one you are not allowed to ride. Pushing stays cheap where OSM
+       # explicitly says you may (bicycle=dismount); everything else foot-only
+       # becomes a last resort rather than a shortcut.
+       else if bicycle=dismount then 4
+       else if footaccess then 300
        else if any_cycleroute then 15
        else if bicycle=use_sidepath then 25
        else 10000

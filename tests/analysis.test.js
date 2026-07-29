@@ -320,7 +320,10 @@ test("scoreRide penalises retracing", () => {
   const analysis = analyseRoute(fixture("niceroad").messages);
   const clean = scoreRide({ analysis, retrace: 0 }).score;
   const doubled = scoreRide({ analysis, retrace: 1 }).score;
-  assert.equal(clean - doubled, SCORE_WEIGHTS.retrace);
+  // Exact to floating-point tolerance: summing nine weighted terms leaves the
+  // difference at 23.000000000000004, which is the same number.
+  assert.ok(Math.abs((clean - doubled) - SCORE_WEIGHTS.retrace) < 1e-9,
+    `${clean - doubled} should be ${SCORE_WEIGHTS.retrace}`);
 });
 
 test("scoreRide never returns a component outside its weight (upper clamp)", () => {

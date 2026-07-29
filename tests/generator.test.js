@@ -202,3 +202,49 @@ test("migrateProfilePref does not mutate its input", () => {
   migrateProfilePref(before);
   assert.equal(before.profile, "fastbike");
 });
+
+// ---------- buildCandidatePlan ----------
+// The plan is what the generator's search breadth actually is: one entry per
+// (corridor, shape) pair it will route. Parallel routing only helps if this
+// list is allowed to grow, so it has explicit width knobs.
+const { buildCandidatePlan } = require("../lib.js");
+
+const corr = (bearing) => ({ bearing, analysis: { escapeM: 2000, lights: 3 } });
+const variants = [{ lensFrac: 0.12, side: 1 }, { lensFrac: 0.2, side: -1 }, { lensFrac: 0.32, side: 1 }];
+
+test("buildCandidatePlan pairs every kept corridor with every shape", () => {
+  const plan = buildCandidatePlan({
+    corridors: [corr(0), corr(90)], variants, maxCorridors: 4, turnaroundRanks: 2,
+  });
+  assert.equal(plan.length, 6);
+  assert.deepEqual(plan.map((p) => p.corridor.bearing), [0, 0, 0, 90, 90, 90]);
+  assert.deepEqual(plan.slice(0, 3).map((p) => p.variant), variants);
+});
+
+test("buildCandidatePlan caps how many corridors it will ride out along", () => {
+  const plan = buildCandidatePlan({
+    corridors: [corr(0), corr(60), corr(120), corr(180), corr(240)],
+    variants, maxCorridors: 3, turnaroundRanks: 2,
+  });
+  assert.deepEqual([...new Set(plan.map((p) => p.corridor.bearing))], [0, 60, 120]);
+});
+
+test("buildCandidatePlan spreads shapes across turnarounds so they differ", () => {
+  // Without this every shape for a corridor rides out to the same place and
+  // the extra candidates are near-duplicates.
+  const plan = buildCandidatePlan({
+    corridors: [corr(0)], variants, maxCorridors: 4, turnaroundRanks: 3,
+  });
+  assert.deepEqual(plan.map((p) => p.turnaroundRank), [0, 1, 2]);
+});
+
+test("buildCandidatePlan cycles turnarounds when there are more shapes than ranks", () => {
+  const plan = buildCandidatePlan({
+    corridors: [corr(0)], variants, maxCorridors: 4, turnaroundRanks: 2,
+  });
+  assert.deepEqual(plan.map((p) => p.turnaroundRank), [0, 1, 0]);
+});
+
+test("buildCandidatePlan on no corridors plans nothing", () => {
+  assert.deepEqual(buildCandidatePlan({ corridors: [], variants, maxCorridors: 4, turnaroundRanks: 2 }), []);
+});
