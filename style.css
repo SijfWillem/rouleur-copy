@@ -799,30 +799,62 @@ html[data-mode="modern"] #sidebar { background: var(--bg); }
 html[data-mode="modern"] .hero {
   background: var(--panel); border: var(--border-w) solid var(--border);
   box-shadow: var(--shadow);
+  padding: 10px 12px; gap: 10px;
 }
 html[data-mode="modern"] .appearance { box-shadow: none; background: transparent; }
 html[data-mode="modern"] .hero::after { display: none; }
 html[data-mode="modern"] .logo-bike {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  border-radius: 16px; padding: 10px 12px; color: #fff;
+  border-radius: 12px; padding: 7px 9px; color: #fff;
+  width: 52px; height: 21px;
 }
+/* The wheels spinning forever is the loudest thing in the sidebar; in modern
+   mode they hold still until you hover the header. */
+html[data-mode="modern"] .logo-bike .wheel-spin { animation: none; }
+html[data-mode="modern"] .hero:hover .logo-bike .wheel-spin { animation: wheel-roll 2.4s linear infinite; }
 html[data-mode="modern"] .hero h1 {
   color: var(--text); text-transform: none; letter-spacing: -0.3px;
-  text-shadow: none; font-weight: 800;
+  text-shadow: none; font-weight: 800; font-size: 21px;
 }
-html[data-mode="modern"] .tagline,
-html[data-mode="modern"] .tagline strong { color: var(--muted); }
-html[data-mode="modern"] .tagline strong { color: var(--text); font-weight: 600; }
-html[data-mode="modern"] .crest { filter: drop-shadow(0 1px 3px rgba(0,0,0,.25)); }
+/* 104px of the sidebar was a strapline explaining an app you are already
+   looking at — and it pushed the primary action below the fold. */
+html[data-mode="modern"] .tagline { display: none; }
+html[data-mode="modern"] .crest { filter: drop-shadow(0 1px 3px rgba(0,0,0,.25)); width: 34px; height: 40px; }
 
 html[data-mode="modern"] .panel {
   border-width: var(--border-w); border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 12px; gap: 10px;
 }
 html[data-mode="modern"] .panel-head {
   text-transform: none; letter-spacing: 0; font-weight: 600; font-size: 14px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border); padding-bottom: 8px;
 }
 html[data-mode="modern"] .gen-panel { box-shadow: var(--shadow); }
+
+/* Density. The sidebar had 1736px of content in a 720px viewport, which put
+   Generate — the thing most people open this for — a full screen below the
+   fold. Tighter gaps and quieter labels, no smaller type. */
+html[data-mode="modern"] #sidebar {
+  gap: 10px; padding: 14px;
+  background: var(--bg); /* drop the 45° diagonal texture */
+}
+html[data-mode="modern"] .field { gap: 5px; }
+html[data-mode="modern"] .field > span {
+  text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 500;
+}
+html[data-mode="modern"] .stat { padding: 10px 12px; }
+html[data-mode="modern"] .stat-label { letter-spacing: .3px; }
+
+/* The four stats were wrapping to one per row — 312px of sidebar to say
+   "0.0 km, 0 m, 0 m, 0". `flex: 1 1 50%` could not hold two across at this
+   width; an explicit 2-column grid can. */
+html[data-mode="modern"] .stats {
+  display: grid; grid-template-columns: 1fr 1fr; padding: 0;
+}
+html[data-mode="modern"] .stat { border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+html[data-mode="modern"] .stat:nth-child(2n) { border-right: none; }
+html[data-mode="modern"] .stat:nth-last-child(-n+2) { border-bottom: none; }
+html[data-mode="modern"] .account-bar { margin-top: 0; }
 
 html[data-mode="modern"] input[type="text"],
 html[data-mode="modern"] input[type="number"],
