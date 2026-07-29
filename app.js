@@ -712,10 +712,18 @@ async function uploadCustomProfile(name) {
 
 // Resolves a `#profile` select value to the string BRouter's `profile=` param
 // expects: a no-op for built-in named profiles, a lazy upload for custom ones.
+//
+// Memoises the upload *promise*, not its result: routes now go out several at a
+// time, and awaiting the id before storing it meant every request in the first
+// batch saw an empty slot and uploaded the same profile again. One upload per
+// profile per session, however many callers arrive together.
 async function resolveProfileParam(profileValue) {
   if (!CUSTOM_PROFILES[profileValue]) return profileValue;
-  if (customProfileIds[profileValue]) return customProfileIds[profileValue];
-  customProfileIds[profileValue] = await uploadCustomProfile(profileValue);
+  if (!customProfileIds[profileValue]) {
+    customProfileIds[profileValue] = uploadCustomProfile(profileValue)
+      // Clear the slot on failure so a later route can retry the upload.
+      .catch((err) => { customProfileIds[profileValue] = null; throw err; });
+  }
   return customProfileIds[profileValue];
 }
 
@@ -1328,17 +1336,69 @@ function elevGainOf(coords) {
   return g;
 }
 
+// ---------- Overpass answer cache ----------
+// The three lookups below cost ~29 s of the generator's 45 s budget between
+// them, for data that is the same for every rider starting in the same place
+// and only changes when someone edits OSM. Cached on a coarse grid (see
+// geoCacheKey) and kept in localStorage, so only the first generation in a
+// region pays. `geoMemo` holds the in-flight/settled promise per key, which
+// also stops two callers firing the same 29 s query at once.
+//
+// The cache is purely a speed-up: every failure path here falls through to a
+// live query rather than surfacing an error.
+const GEO_CACHE_STORE = "rouleur.overpass.v1";
+const GEO_CACHE_MAX = 12; // ~4 regions x 3 query kinds
+const geoMemo = new Map();
+
+function readGeoCache() {
+  try { return JSON.parse(localStorage.getItem(GEO_CACHE_STORE)) || {}; }
+  catch (e) { return {}; }
+}
+
+function writeGeoCache(key, data) {
+  const now = Date.now();
+  try {
+    localStorage.setItem(GEO_CACHE_STORE,
+      JSON.stringify(putCacheEntry(readGeoCache(), key, data, now, GEO_CACHE_MAX)));
+  } catch (e) {
+    // Out of quota, or storage denied (private mode). Try keeping just this
+    // entry — a big single region is worth more than a stale small one — and
+    // if even that fails, run without a persistent cache.
+    try {
+      localStorage.setItem(GEO_CACHE_STORE,
+        JSON.stringify(putCacheEntry({}, key, data, now, GEO_CACHE_MAX)));
+    } catch (e2) { /* no persistence available; the memo still helps this session */ }
+  }
+}
+
+function cachedOverpass(key, fetcher) {
+  if (geoMemo.has(key)) return geoMemo.get(key);
+
+  const stored = cachedPayload(readGeoCache()[key], Date.now(), OVERPASS_TTL_MS);
+  if (stored) {
+    const hit = Promise.resolve(stored);
+    geoMemo.set(key, hit);
+    return hit;
+  }
+
+  const pending = fetcher()
+    .then((data) => { writeGeoCache(key, data); return data; })
+    // Don't leave a rejected promise memoised — the next attempt should retry.
+    .catch((err) => { geoMemo.delete(key); throw err; });
+  geoMemo.set(key, pending);
+  return pending;
+}
+
 // Query the OSM cycle node-network (signed local/regional/national routes)
 // around the start. These junctions are great loop waypoints because routing
 // between them tends to follow real, signposted cycle paths.
-let networkCacheKey = null, networkCache = null;
-async function fetchCycleNetwork(start, radiusM) {
+function fetchCycleNetwork(start, radiusM) {
   const r = Math.min(Math.max(Math.round(radiusM), 1500), 40000);
-  // Reuse the last result when the start barely moved (~1 km grid) and the
-  // radius is in the same 2 km bucket — Overpass rate-limits rapid queries.
-  const key = `${start.lat.toFixed(2)},${start.lon.toFixed(2)}@${Math.round(r / 2000)}`;
-  if (key === networkCacheKey && networkCache) return networkCache;
+  const key = geoCacheKey("network", start.lat, start.lon, r, 2000);
+  return cachedOverpass(key, () => queryCycleNetwork(start, r));
+}
 
+async function queryCycleNetwork(start, r) {
   const ll = `${start.lat.toFixed(5)},${start.lon.toFixed(5)}`;
   const q = `[out:json][timeout:25];(` +
     `node(around:${r},${ll})["rcn_ref"];` +
@@ -1348,13 +1408,9 @@ async function fetchCycleNetwork(start, radiusM) {
   const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
-  const points = (data.elements || [])
+  return (data.elements || [])
     .filter((e) => e.lat && e.lon)
     .map((e) => ({ lat: e.lat, lon: e.lon }));
-
-  networkCacheKey = key;
-  networkCache = points;
-  return points;
 }
 
 function nearestPoint(points, target) {
@@ -1374,12 +1430,13 @@ function snapNear(points, target, tolM) {
 }
 
 // Query nearby towns/villages/hamlets to ride out to (named place nodes).
-let townCacheKey = null, townCache = null;
-async function fetchTowns(start, radiusM) {
+function fetchTowns(start, radiusM) {
   const r = Math.min(Math.max(Math.round(radiusM), 3000), 60000);
-  const key = `${start.lat.toFixed(2)},${start.lon.toFixed(2)}@${Math.round(r / 3000)}`;
-  if (key === townCacheKey && townCache) return townCache;
+  const key = geoCacheKey("towns", start.lat, start.lon, r, 3000);
+  return cachedOverpass(key, () => queryTowns(start, r));
+}
 
+async function queryTowns(start, r) {
   const ll = `${start.lat.toFixed(5)},${start.lon.toFixed(5)}`;
   const q = `[out:json][timeout:25];(` +
     `node(around:${r},${ll})["place"~"^(town|village|hamlet)$"]["name"];` +
@@ -1387,13 +1444,9 @@ async function fetchTowns(start, radiusM) {
   const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
-  const towns = (data.elements || [])
+  return (data.elements || [])
     .filter((e) => e.lat && e.lon && e.tags && e.tags.name)
     .map((e) => ({ lat: e.lat, lon: e.lon, name: e.tags.name, place: e.tags.place }));
-
-  townCacheKey = key;
-  townCache = towns;
-  return towns;
 }
 
 // ---------- Sightseeing points of interest ----------
@@ -1422,12 +1475,13 @@ const sightWeight = (k) => SIGHT_WEIGHT[k] || 2;
 const titleCase = (s) => (s || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
 // Query nearby tourism / historic / natural points of interest.
-let sightCacheKey = null, sightCache = null;
-async function fetchSights(start, radiusM) {
+function fetchSights(start, radiusM) {
   const r = Math.min(Math.max(Math.round(radiusM), 3000), 60000);
-  const key = `${start.lat.toFixed(2)},${start.lon.toFixed(2)}@${Math.round(r / 3000)}`;
-  if (key === sightCacheKey && sightCache) return sightCache;
+  const key = geoCacheKey("sights", start.lat, start.lon, r, 3000);
+  return cachedOverpass(key, () => querySights(start, r));
+}
 
+async function querySights(start, r) {
   const ll = `${start.lat.toFixed(5)},${start.lon.toFixed(5)}`;
   const q = `[out:json][timeout:25];(` +
     `nwr(around:${r},${ll})["tourism"~"^(attraction|viewpoint)$"];` +
@@ -1438,7 +1492,7 @@ async function fetchSights(start, radiusM) {
   const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
-  const sights = (data.elements || []).map((e) => {
+  return (data.elements || []).map((e) => {
     const lat = e.lat != null ? e.lat : e.center && e.center.lat;
     const lon = e.lon != null ? e.lon : e.center && e.center.lon;
     if (lat == null || lon == null) return null;
@@ -1446,10 +1500,6 @@ async function fetchSights(start, radiusM) {
     const kind = t.tourism || t.historic || t.natural || t.man_made || "attraction";
     return { lat, lon, name: t.name || null, kind };
   }).filter(Boolean);
-
-  sightCacheKey = key;
-  sightCache = sights;
-  return sights;
 }
 
 // Sights whose point lies within bufferM of the route polyline.
@@ -1490,6 +1540,15 @@ function clearSights() { if (sightLayer) sightLayer.clearLayers(); }
 const PROBE_BEARINGS = 6;
 const PROBE_MAX_M = 8000;
 const GENERATE_DEADLINE_MS = 45000;
+// How many BRouter requests may be in flight at once. It's a free public
+// service, so this stays deliberately modest — four, not forty. A candidate
+// does its corrective re-route sequentially, so this is the true ceiling.
+const ROUTE_CONCURRENCY = 4;
+// Search breadth. With routing parallel and the Overpass lookups cached, the
+// 45 s budget no longer caps this at nine — these are the two numbers to raise
+// once you've measured whether breadth or the scoring function is the limit.
+const PLAN_MAX_CORRIDORS = 4;
+const PLAN_TURNAROUND_RANKS = 3;
 // Smallest target distance the generator can actually serve. Below this the
 // probe reach's floor (2*ESCAPE_RUN_M = 3000 m, see probeEscapeCorridors)
 // cannot satisfy MAX_ESCAPE_SHARE (escape + return <= half the ride): the
@@ -1505,20 +1564,13 @@ async function probeEscapeCorridors(start, targetM) {
   // would fail to find a corridor by construction, not by bad luck.
   const reach = Math.max(2 * ESCAPE_RUN_M, Math.min(PROBE_MAX_M, targetM * 0.25));
   const bearings = Array.from({ length: PROBE_BEARINGS }, (_, i) => (i * 360) / PROBE_BEARINGS);
-  const probes = [];
-  // Two at a time: BRouter is a free public service.
-  for (let i = 0; i < bearings.length; i += 2) {
-    const batch = bearings.slice(i, i + 2).map(async (bearing) => {
-      const to = destPoint(start.lat, start.lon, bearing, reach);
-      try {
-        const route = await routeVia([start, to], el.profile.value);
-        return { bearing, analysis: analyseRoute(route.messages) };
-      } catch (e) {
-        return null; // water, no through road — that bearing is simply out
-      }
-    });
-    probes.push(...(await Promise.all(batch)));
-  }
+  // runInBatches maps a rejected probe to null, which is the right reading
+  // here: water, or no through road, means that bearing is simply out.
+  const probes = await runInBatches(bearings, ROUTE_CONCURRENCY, async (bearing) => {
+    const to = destPoint(start.lat, start.lon, bearing, reach);
+    const route = await routeVia([start, to], el.profile.value);
+    return { bearing, analysis: analyseRoute(route.messages) };
+  });
   return rankCorridors(probes.filter(Boolean), targetM);
 }
 
@@ -1585,12 +1637,14 @@ async function generateLoops() {
   const finish = () => { el.genBtn.disabled = false; el.genBtn.classList.remove("busy"); stopGenLoadingAnim(); };
 
   // 1 + 2. Which way is out of town, and where is worth riding to? These are
-  // independent, and measured wildly asymmetric: six BRouter probes take about
-  // 5 s (1.6 s each, two at a time) while the Overpass places lookup takes
-  // ~29 s. Run sequentially they ate the whole 45 s budget and only three
-  // candidates ever got routed. Overlapped, the probes hide inside the
-  // Overpass wait. The two Overpass calls stay serialised with each other —
-  // firing them together trips Overpass's concurrent-request limit.
+  // independent, and measured wildly asymmetric: the BRouter probes take a few
+  // seconds (1.6 s each, ROUTE_CONCURRENCY at a time) while a cold Overpass
+  // places lookup takes ~29 s. Run sequentially they ate the whole 45 s budget
+  // and only three candidates ever got routed. Overlapped, the probes hide
+  // inside the Overpass wait; once that region is cached (see cachedOverpass)
+  // this phase costs the probes alone. The two Overpass calls stay serialised
+  // with each other — firing them together trips Overpass's concurrent-request
+  // limit, and on a warm cache they cost nothing anyway.
   setGen(`Probing ${PROBE_BEARINGS} ways out of town…`);
   const [corridors, placeData] = await Promise.all([
     probeEscapeCorridors(start, targetM),
@@ -1634,18 +1688,20 @@ async function generateLoops() {
     return;
   }
   // 3. Candidates: the best corridors, three shapes each, spread across the
-  // top two turnarounds so not every shape rides out to the same place.
-  // (variant 0 and 2 use the best-scoring turnaround, variant 1 the runner-up.)
-  const plan = [];
-  for (const corridor of corridors.slice(0, 3)) {
-    SHAPE_VARIANTS.forEach((variant, i) => plan.push({ corridor, variant, turnaroundRank: i % 2 }));
-  }
+  // top turnarounds so not every shape rides out to the same place.
+  const plan = buildCandidatePlan({
+    corridors,
+    variants: SHAPE_VARIANTS,
+    maxCorridors: PLAN_MAX_CORRIDORS,
+    turnaroundRanks: PLAN_TURNAROUND_RANKS,
+  });
 
-  const scored = [];
-  for (let i = 0; i < plan.length; i++) {
-    if (Date.now() > deadline) { setGen("Taking too long — showing what's ready."); break; }
-    setGen(`Plotting ride ${i + 1} of ${plan.length}…`);
-    const { corridor, variant, turnaroundRank } = plan[i];
+  // Routed ROUTE_CONCURRENCY at a time rather than one after another. The
+  // deadline is checked between batches, so a slow network still degrades to
+  // "here's what finished" instead of hanging.
+  let plotted = 0;
+  setGen(`Plotting ${plan.length} rides…`);
+  const attempted = await runInBatches(plan, ROUTE_CONCURRENCY, async ({ corridor, variant, turnaroundRank }) => {
     // Aim the turnaround so the loop lands on target, then correct once.
     const escapeFloorM = corridor.analysis.escapeM || 0;
     let wantM = Math.max(escapeFloorM + 1000, targetM * 0.30);
@@ -1655,8 +1711,13 @@ async function generateLoops() {
       const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank });
       if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
-    if (candidate) scored.push(candidate);
-  }
+    setGen(`Plotted ${++plotted} of ${plan.length} rides…`);
+    return candidate;
+  }, { shouldStop: () => Date.now() > deadline });
+
+  // Fewer results than planned means the deadline cut the run short.
+  if (attempted.length < plan.length) setGen("Taking too long — showing what's ready.");
+  const scored = attempted.filter(Boolean);
 
   // 4. Gate on distance, rank on quality, keep the best five.
   let keep = scored.filter((c) => withinDistanceGate(c.distance, targetM));
@@ -1684,7 +1745,8 @@ async function generateLoops() {
   setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready, best first`
     + (escapeKm && !corridorsStayUrban ? ` · open road after ${escapeKm} km` : " · these stay fairly urban")
     + (relaxed ? " · distances are off target here" : ""));
-  toast(`Best ride: ${(best.distance / 1000).toFixed(1)} km, ${best.analysis.lights} traffic light${best.analysis.lights === 1 ? "" : "s"}`, "success");
+  const bestStops = Math.round(best.analysis.expectedStops || 0);
+  toast(`Best ride: ${(best.distance / 1000).toFixed(1)} km, ${bestStops} traffic light${bestStops === 1 ? "" : "s"}`, "success");
 }
 
 // Small normalized SVG sketch of a route's shape for the option card.
@@ -1715,7 +1777,19 @@ function miniThumb(coords) {
 
 function renderOptionCard(opt, i) {
   const a = opt.analysis || {};
-  const lights = a.lights || 0;
+  // The direction-discounted figure, rounded: `lights` counts every signal node
+  // the route passes, but roughly half of the directional ones face the other
+  // way and never stop you. Titled with the raw count so the number behind it
+  // is one hover away rather than lost.
+  const stops = Math.round(a.expectedStops || 0);
+  const stopsTitle = `${a.lights || 0} signal node${a.lights === 1 ? "" : "s"} on route; `
+    + `about ${stops} should actually stop you`;
+  const urban = Math.round((a.urbanFrac || 0) * 100);
+  // Only shown when there is some, because the honest answer is normally none.
+  const illegalM = Math.round((a.illegalFrac || 0) * (a.totalM || 0));
+  const illegal = illegalM >= 50
+    ? ` · <span class="warn" title="Cycling is not permitted on this much of the route">🚷 ${illegalM} m</span>`
+    : "";
   const escape = a.escapeM == null ? "stays urban" : `${(a.escapeM / 1000).toFixed(1)} km to open road`;
   const sights = (opt.sights || []).length;
   const card = document.createElement("button");
@@ -1726,7 +1800,7 @@ function renderOptionCard(opt, i) {
     <div class="route-meta">
       <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km${i === 0 ? '<span class="route-badge">best</span>' : ""}</span>
       <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${escapeHTML(opt.town || "open country")}</span> · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
-      <span class="route-facts">🚦 ${lights} · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac${sights ? ` · 👁 ${sights}` : ""}</span>
+      <span class="route-facts"><span title="${escapeAttr(stopsTitle)}">🚦 ${stops}</span> · 🏙 ${urban}% town · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac${sights ? ` · 👁 ${sights}` : ""}${illegal}</span>
     </div>`;
   card.addEventListener("click", () => selectOption(i));
   card.addEventListener("mouseenter", () => showPreview(opt));

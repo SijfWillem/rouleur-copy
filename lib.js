@@ -100,6 +100,16 @@ const BAD_SMOOTHNESS = /^(bad|very_bad|horrible|very_horrible|impassable)$/;
 const URBAN_CLASS = new Set(["residential", "living_street", "service"]);
 const OPEN_CLASS = new Set(["unclassified", "tertiary", "secondary"]);
 const PATH_CLASS = new Set(["cycleway", "path"]);
+// Ways a road bike has no business on. Measured on a real winning candidate:
+// 2.0 km of highway=pedestrian and 1.4 km of footway, both invisible to the
+// score because they're often paved and so escaped the surface penalty.
+const UNRIDABLE_CLASS = new Set(["pedestrian", "footway", "steps", "bridleway", "corridor"]);
+// On a footway or in a pedestrian zone, cycling is only legal where a bicycle
+// tag says so — in the Netherlands an untagged `highway=footway` is a voetpad
+// you may not ride. Measured on one real candidate: of 3.4 km of footway and
+// pedestrian zone, 1.1 km was not legally rideable (716 m explicitly
+// `bicycle=no`, 380 m untagged) while 2.3 km was permitted.
+const BIKE_ALLOWED = /^(yes|permissive|designated|official)$/;
 
 // Facts about one way. `urbanish` means "still in town" — measured to be far
 // more reliable than BRouter's estimated_town_class, which is suppressed on
@@ -119,11 +129,18 @@ function classifyWay(tags) {
 
   const speed = speedOf(t.maxspeed);
   const zoneSpeed = speedOf(t["zone:maxspeed"]);
-  const urbanish = t.lit === "yes"
+  // "Actually in a built-up area", by the tags that say so.
+  const builtUp = t.lit === "yes"
     || (speed !== null && speed <= 30)
     || (zoneSpeed !== null && zoneSpeed <= 30)
-    || URBAN_CLASS.has(highway)
-    || grade === "rough";
+    || URBAN_CLASS.has(highway);
+  // `urbanish` is the escape scan's question — "have we broken out into open
+  // country yet?" — and a rough lane answers no, so it stays folded in here.
+  // It is deliberately NOT the city-kilometres metric: billing a rural cobbled
+  // lane as town would penalise it twice over, once as urban and again as
+  // rough surface, under a name that doesn't describe it. `builtUp` is the one
+  // urbanFrac uses.
+  const urbanish = builtUp || grade === "rough";
 
   // A cycleway is only "open road" when it isn't an urban sidepath: measurement
   // showed cycleway share alone is worthless, the worse route had 54% of it.
@@ -138,7 +155,16 @@ function classifyWay(tags) {
   );
 
   const classOf = (key) => (t[key] == null ? null : speedOf(t[key]));
-  return { urbanish, open, surface: grade, forest: classOf("estimated_forest_class"), river: classOf("estimated_river_class") };
+  const unridable = UNRIDABLE_CLASS.has(highway);
+  return {
+    urbanish, builtUp, open, surface: grade,
+    unridable,
+    // A route you are not allowed to ride is broken, not merely unpleasant, so
+    // it is measured separately from `unridable` and priced far higher.
+    illegal: unridable && !BIKE_ALLOWED.test(t.bicycle || ""),
+    forest: classOf("estimated_forest_class"),
+    river: classOf("estimated_river_class"),
+  };
 }
 
 // ---------- Route analysis ----------
@@ -150,9 +176,12 @@ const ESCAPE_RUN_M = 1500; // a stretch this long with no lights and nothing urb
 
 function emptyAnalysis() {
   return {
-    totalM: 0, lights: 0, crossings: 0, nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
+    totalM: 0, lights: 0, expectedStops: 0, crossings: 0, crossingsPerKm: 0,
+    nodeCost: 0, nodeCostPerKm: 0, stopsPerKm: 0,
     escapeM: null, exitPoint: null,
-    openFrac: 0, smoothFrac: 0, roughFrac: 0, unpavedFrac: 0, scenery: 0,
+    openFrac: 0, urbanFrac: 0, unridableFrac: 0, illegalFrac: 0,
+    smoothFrac: 0, roughFrac: 0, unpavedFrac: 0,
+    scenery: 0, greenFrac: 0, waterFrac: 0,
   };
 }
 
@@ -168,7 +197,8 @@ function analyseRoute(messages) {
   const iNodeCost = header.indexOf("NodeCost");
 
   const a = emptyAnalysis();
-  let openM = 0, smoothM = 0, roughM = 0, unpavedM = 0, sceneryM = 0, sceneryWeighted = 0;
+  let openM = 0, smoothM = 0, roughM = 0, unpavedM = 0, urbanM = 0, unridableM = 0, illegalM = 0;
+  let forestM = 0, forestWeighted = 0, riverM = 0, riverWeighted = 0;
   let runStartM = null, runStartAt = null, runM = 0;
   let prevLat = null, prevLon = null;
 
@@ -177,24 +207,47 @@ function analyseRoute(messages) {
     const d = parseFloat(row[iDist]) || 0;
     const way = classifyWay(row[iWay]);
     const nodeTags = iNode >= 0 ? row[iNode] || "" : "";
+    // Any signal at all — what the escape scan cares about, since a light of
+    // any kind means you haven't left town yet.
     const isLight = nodeTags.indexOf("traffic_signals") >= 0;
+    const isCrossing = nodeTags.indexOf("highway=crossing") >= 0;
+    // A signalised crossing is a light, not an additional plain crossing; it
+    // used to be counted as both.
+    const isSignalCrossing = isCrossing && nodeTags.indexOf("crossing=traffic_signals") >= 0;
+    const isSignalJunction = nodeTags.indexOf("highway=traffic_signals") >= 0;
+    // `traffic_signals:direction=forward|backward` means the signal governs one
+    // direction of travel only, and BRouter's messages never say which way we
+    // traverse the way — its own NodeCost charges every signal at full price
+    // (measured: 120 at all 15 signal nodes of a real Amsterdam ride), so it
+    // can't resolve this either. Half a stop is the honest expected value.
+    // `lights` still reports every signal node, so nothing is hidden.
+    const isDirectional = nodeTags.indexOf("traffic_signals:direction") >= 0;
     const lat = iLat >= 0 ? parseFloat(row[iLat]) / 1000000 : null;
     const lon = iLon >= 0 ? parseFloat(row[iLon]) / 1000000 : null;
 
-    if (isLight) a.lights++;
-    if (nodeTags.indexOf("highway=crossing") >= 0) a.crossings++;
+    if (isSignalJunction || isSignalCrossing) {
+      a.lights++;
+      a.expectedStops += isSignalJunction && isDirectional ? 0.5 : 1;
+    }
+    if (isCrossing && !isSignalCrossing) a.crossings++;
     if (iNodeCost >= 0) a.nodeCost += parseFloat(row[iNodeCost]) || 0;
 
     const startedAtM = a.totalM;
     a.totalM += d;
     if (way.open) openM += d;
+    if (way.builtUp) urbanM += d;
+    if (way.unridable) unridableM += d;
+    if (way.illegal) illegalM += d;
     if (way.surface === "smooth") smoothM += d;
     else if (way.surface === "rough") roughM += d;
     else if (way.surface === "unpaved") unpavedM += d;
-    if (way.forest != null || way.river != null) {
-      sceneryWeighted += (((way.forest || 0) + (way.river || 0)) / 2) * d;
-      sceneryM += d;
-    }
+    // Forest and river are averaged over their OWN tagged distance. Treating a
+    // missing component as class 0 (what this used to do) punished a route for
+    // BRouter's tagging gaps: measured on real candidates, ~46% of distance
+    // carries no forest class, which dragged every ride into the same 0.57-0.68
+    // band and left the term unable to discriminate.
+    if (way.forest != null) { forestWeighted += way.forest * d; forestM += d; }
+    if (way.river != null) { riverWeighted += way.river * d; riverM += d; }
 
     // Walk outward looking for the first sustained stretch that is neither
     // urban nor interrupted; its beginning is where the ride escapes town.
@@ -224,8 +277,16 @@ function analyseRoute(messages) {
   // The score uses stopsPerKm, not nodeCost: node costs are set by the active
   // profile (the tuned one prices a light at 120, trekking at 20), so nodeCost
   // cannot be compared between profiles. Counted stops can.
-  a.stopsPerKm = km > 0 ? a.lights / km : 0;
-  if (a.totalM > 0) a.openFrac = openM / a.totalM;
+  // Direction-discounted, so the score reflects the stops you actually make
+  // rather than every signal node the route passes.
+  a.stopsPerKm = km > 0 ? a.expectedStops / km : 0;
+  a.crossingsPerKm = km > 0 ? a.crossings / km : 0;
+  if (a.totalM > 0) {
+    a.openFrac = openM / a.totalM;
+    a.urbanFrac = urbanM / a.totalM;
+    a.unridableFrac = unridableM / a.totalM;
+    a.illegalFrac = illegalM / a.totalM;
+  }
   // smoothFrac/roughFrac/unpavedFrac are proportions of GRADED distance only —
   // ways with no explicit smooth/rough/unpaved surface tag ("unknown") are
   // excluded from both numerator and denominator, mirroring `scenery` below.
@@ -239,7 +300,14 @@ function analyseRoute(messages) {
     a.roughFrac = roughM / gradedM;
     a.unpavedFrac = unpavedM / gradedM;
   }
-  a.scenery = sceneryM > 0 ? sceneryWeighted / sceneryM / 6 : 0;
+  a.greenFrac = forestM > 0 ? forestWeighted / forestM / 6 : 0;
+  a.waterFrac = riverM > 0 ? riverWeighted / riverM / 6 : 0;
+  // Forest-dominant. Measured across five real Amsterdam candidates,
+  // estimated_river_class sits at 6 over 38 of 41.5 km — in the Netherlands
+  // you are almost always near water, so it is very nearly a constant and can
+  // barely rank anything. Greenness varies 1-6 and does the actual work; water
+  // stays in as a genuine but smaller pleasure.
+  a.scenery = SCENERY_GREEN_SHARE * a.greenFrac + (1 - SCENERY_GREEN_SHARE) * a.waterFrac;
   // An escape run that never ended before the route did doesn't count.
   if (a.escapeM !== null && a.exitPoint === null) a.escapeM = null;
   return a;
@@ -673,7 +741,45 @@ function retraceFraction(coords, cellM = 60) {
 // acceptance criteria actually measure (>=40% open, <=10% retrace).
 // Total of the positive components: 15+25+20+22+10 = 92; retrace is a
 // separate 23-point penalty, not a slice of the same 100.
-const SCORE_WEIGHTS = { escape: 15, stops: 25, tarmac: 20, openRoad: 22, scenery: 10, retrace: 23 };
+// Rewards are positive, annoyances negative. Rebalanced rather than extended:
+// `urban` had to come out of `openRoad`'s share, because `open` is *defined* as
+// `!urbanish && ...`, so rewarding open road and penalising town were already
+// measuring two sides of one property — stacking both at full weight would
+// double-count it. Everything except the two new penalties and scenery is
+// unchanged.
+const SCORE_WEIGHTS = {
+  escape: 15,
+  stops: 25,        // still the single biggest concern: stop-start riding ruins a ride
+  tarmac: 20,
+  openRoad: 14,     // was 22; `urban` now carries the other half of this signal
+  scenery: 18,      // was 10 — raised, but deliberately still under stops and tarmac
+  retrace: 23,
+  urban: 20,        // city/built-up kilometres, previously measured and discarded
+  crossings: 10,    // annoyance rather than a full stop, so cheaper than `stops`
+  unridable: 8,     // legal but no place for a road bike: a real cost, a mild one
+  illegal: 30,      // a stretch you may not ride at all — see ILLEGAL_FULL_FRAC
+};
+// Crossings per km at which the crossing penalty is fully paid. Measured on real
+// candidates: 0.67-1.08/km, so this leaves headroom above the observed range.
+const CROSSINGS_FULL_PER_KM = 1.5;
+// Share of distance on unridable ways at which that penalty is fully paid. A
+// tenth of a ride on footpaths is already a ruined ride, so this bites early.
+const UNRIDABLE_FULL_FRAC = 0.15;
+// Share of distance on ways cycling isn't permitted on at which that penalty is
+// fully paid. Set ABOVE the observed range, not below it: measured illegal
+// shares on real routes are 1.8-2.7%, so a 2% ceiling maxed out every realistic
+// candidate and the term stopped ranking anything — the same saturation mistake
+// STOPS_HALF_PER_KM warns about above. 5% keeps a gradient across the range
+// that actually occurs.
+//
+// The real fix for illegal ways is the routing profile, which now prices
+// foot-only access at 300 instead of stock trekking's 4 (see profiles.js) so
+// BRouter stops treating a bicycle=no footway as a cheap shortcut. This term is
+// the backstop for the residue BRouter genuinely can't avoid: it should prefer
+// a clean route, not declare an otherwise-lovely ride worthless over 274 m.
+const ILLEGAL_FULL_FRAC = 0.05;
+// How much of the scenery term greenness carries, versus water. See analyseRoute.
+const SCENERY_GREEN_SHARE = 0.7;
 const ESCAPE_FULL_M = 8000;      // escaping in 0 m scores full marks, 8 km scores none
 // Traffic lights per km at which the stops score hits half marks. Measured on
 // the reference leg: tuned profile 0.065/km, fastbike 0.47/km, lowtraffic
@@ -698,6 +804,13 @@ function scoreRide({ analysis, retrace = 0 }) {
     openRoad: SCORE_WEIGHTS.openRoad * clamp01(analysis.openFrac || 0),
     scenery: SCORE_WEIGHTS.scenery * clamp01(analysis.scenery || 0),
     retrace: -SCORE_WEIGHTS.retrace * clamp01(retrace),
+    urban: -SCORE_WEIGHTS.urban * clamp01(analysis.urbanFrac || 0),
+    crossings: -SCORE_WEIGHTS.crossings
+      * clamp01((analysis.crossingsPerKm || 0) / CROSSINGS_FULL_PER_KM),
+    unridable: -SCORE_WEIGHTS.unridable
+      * clamp01((analysis.unridableFrac || 0) / UNRIDABLE_FULL_FRAC),
+    illegal: -SCORE_WEIGHTS.illegal
+      * clamp01((analysis.illegalFrac || 0) / ILLEGAL_FULL_FRAC),
   };
   let score = 0;
   for (const k of Object.keys(parts)) score += parts[k];
@@ -762,6 +875,75 @@ function chooseTurnaround(args) {
   return chooseTurnarounds({ ...args, limit: 1 })[0] || null;
 }
 
+// ---------- Cached Overpass answers ----------
+// Landmarks, towns and cycle-network junctions are the generator's single
+// biggest cost: measured at ~29 s of a 45 s budget, for data that is identical
+// for every rider starting in the same place and changes on the timescale of
+// OSM edits, not rides. Keying it onto a coarse grid and keeping it across
+// sessions turns that 29 s into ~0 for every generation after the first in a
+// region. These helpers are the pure half; app.js owns the localStorage I/O.
+
+// Landmarks don't move. Long enough to survive a season of riding from the
+// same address, short enough that new OSM data shows up eventually.
+const OVERPASS_TTL_MS = 21 * 24 * 60 * 60 * 1000;
+
+// A cache key from a start point and a radius, on a ~1 km grid (2 decimal
+// places) and in `bucketM`-wide radius buckets. Two rides from the same
+// address at the same target distance share a key; a start on the far side of
+// a grid boundary does not, which costs one miss and no correctness.
+function geoCacheKey(kind, lat, lon, radiusM, bucketM) {
+  return `${kind}:${lat.toFixed(2)},${lon.toFixed(2)}@${Math.round(radiusM / bucketM)}`;
+}
+
+// The stored payload if the entry is well-formed and inside its TTL, else null.
+// An entry timestamped in the future is rejected rather than trusted forever —
+// that's a clock change or a hand-edited blob, not a fresh answer.
+function cachedPayload(entry, nowMs, ttlMs) {
+  if (!entry || !Number.isFinite(entry.at) || !Array.isArray(entry.data)) return null;
+  const age = nowMs - entry.at;
+  if (age < 0 || age > ttlMs) return null;
+  return entry.data;
+}
+
+// Store `data` under `key`, dropping the oldest entries past `maxEntries` and
+// any malformed neighbour. Returns a new store; never mutates the one given,
+// so a failed write can't leave a half-updated cache behind.
+function putCacheEntry(store, key, data, nowMs, maxEntries) {
+  const next = {};
+  for (const [k, v] of Object.entries(store || {})) {
+    if (k === key) continue;
+    if (v && Number.isFinite(v.at) && Array.isArray(v.data)) next[k] = v;
+  }
+  next[key] = { at: nowMs, data };
+  const keys = Object.keys(next);
+  const over = keys.length - Math.max(1, maxEntries);
+  if (over > 0) {
+    keys.sort((a, b) => next[a].at - next[b].at);
+    for (const k of keys.slice(0, over)) delete next[k];
+  }
+  return next;
+}
+
+// ---------- Bounded-concurrency fan-out ----------
+// Run `worker` over `items`, at most `concurrency` at a time, preserving input
+// order. A rejected worker becomes null rather than abandoning its batch-mates.
+// `shouldStop` is checked before each batch, so a deadline ends the run between
+// batches and the caller keeps whatever finished.
+//
+// Batches rather than a rolling window: BRouter is a free public service and
+// the ceiling on requests in flight wants to be obvious, not emergent.
+async function runInBatches(items, concurrency, worker, { shouldStop } = {}) {
+  const size = Math.max(1, Math.floor(concurrency) || 1);
+  const out = [];
+  for (let i = 0; i < items.length; i += size) {
+    if (shouldStop && shouldStop()) break;
+    const batch = items.slice(i, i + size).map((item, j) =>
+      Promise.resolve().then(() => worker(item, i + j)).catch(() => null));
+    out.push(...(await Promise.all(batch)));
+  }
+  return out;
+}
+
 // ---------- Candidate ride geometry ----------
 // Three ride shapes per corridor: lean, fatter, and a third fatter still —
 // so the presented options aren't all the same ride. The third exists because
@@ -774,6 +956,22 @@ const SHAPE_VARIANTS = [
   { lensFrac: 0.20, side: -1 },
   { lensFrac: 0.32, side: 1 },
 ];
+
+// One entry per (corridor, shape) pair the generator will route — i.e. the
+// search breadth. `maxCorridors` and `turnaroundRanks` are the knobs worth
+// turning once routing is no longer serial: more corridors widens where a ride
+// can head, more turnaround ranks stops every shape on one corridor riding out
+// to the same landmark and coming back a near-duplicate.
+function buildCandidatePlan({ corridors, variants, maxCorridors, turnaroundRanks }) {
+  const ranks = Math.max(1, turnaroundRanks || 1);
+  const plan = [];
+  for (const corridor of (corridors || []).slice(0, maxCorridors)) {
+    (variants || []).forEach((variant, i) => {
+      plan.push({ corridor, variant, turnaroundRank: i % ranks });
+    });
+  }
+  return plan;
+}
 
 // A lens-shaped ride out to the turnaround and back on the other side.
 //
@@ -824,7 +1022,9 @@ if (typeof module !== "undefined" && module.exports) {
     retraceFraction,
     SCORE_WEIGHTS, scoreRide, withinDistanceGate,
     rankCorridors, chooseTurnaround, chooseTurnarounds,
-    SHAPE_VARIANTS, buildCandidateWaypoints,
+    SHAPE_VARIANTS, buildCandidateWaypoints, buildCandidatePlan,
+    OVERPASS_TTL_MS, geoCacheKey, cachedPayload, putCacheEntry,
+    runInBatches,
     migrateProfilePref,
   };
 }
