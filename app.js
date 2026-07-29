@@ -1,12 +1,47 @@
-/* Roadbike GPX Builder
+/* Rouleur — roadbike GPX builder
  * Click to drop waypoints -> snap to roads via BRouter -> export a device-ready GPX.
+ *
+ * This file is the DOM/map/network layer. The pure logic it leans on
+ * (geometry, escaping, surface + climb analysis, GPX text, share links) lives
+ * in lib.js, which loads first and is covered by `node --test tests/*.test.js`.
  */
 
 const BROUTER = "https://brouter.de/brouter";
 const NOMINATIM = "https://nominatim.openstreetmap.org/search";
 const OVERPASS = "https://overpass-api.de/api/interpreter";
+// Storage keys keep the app's original name so existing saved routes and
+// preferences survive the rename to Rouleur. Don't "tidy" these.
 const STORE_KEY = "pedalplotter.routes.v1";
 const PREFS_KEY = "pedalplotter.prefs.v1";
+const API_TIMEOUT_MS = 30000;
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Public routing/map services occasionally rate-limit or drop a request. Retry
+// only likely temporary failures, and cap every wait so the UI cannot spin forever.
+async function fetchReliable(url, options = {}, { attempts = 2, timeout = API_TIMEOUT_MS } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      const temporary = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+      if (!res.ok && temporary && attempt + 1 < attempts) {
+        lastError = new Error(`service returned ${res.status}`);
+      } else {
+        return res;
+      }
+    } catch (err) {
+      lastError = err.name === "AbortError" ? new Error("request timed out") : err;
+      if (attempt + 1 >= attempts) throw lastError;
+    } finally {
+      clearTimeout(timer);
+    }
+    await wait(650 * (attempt + 1) + Math.random() * 350);
+  }
+  throw lastError || new Error("request failed");
+}
 
 // Cloud sync (Supabase) — the anon key below is a public, client-safe key
 // (not a secret): access to data is enforced entirely by row-level-security
@@ -14,9 +49,28 @@ const PREFS_KEY = "pedalplotter.prefs.v1";
 // run fully local/offline (no accounts, no login UI shown).
 const SUPABASE_URL = "";
 const SUPABASE_ANON_KEY = "";
-const supa = (window.supabase && SUPABASE_URL && SUPABASE_ANON_KEY)
-  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
-  : null;
+// The SDK is ~200 KB, so it is fetched only when cloud sync is actually
+// configured — a local-only install pays nothing for it. Pinned to an exact
+// version with an integrity hash: a floating `@2` tag can't be SRI-checked,
+// which would leave a third party able to change the code that handles
+// sign-in. To upgrade, bump the version and recompute:
+//   curl -sL <url> | openssl dgst -sha384 -binary | openssl base64 -A
+const SUPABASE_SDK_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.8/dist/umd/supabase.min.js";
+const SUPABASE_SDK_SRI = "sha384-Tve8O+C6PBzsIMK/IRCwHbi8fyEzXIlIs6OfVBZHubplwYhaQF/4Mzxqgg+pp/oy";
+const cloudConfigured = () => Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+let supa = null;
+
+function loadScript(src, integrity) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.async = true;
+    if (integrity) { s.integrity = integrity; s.crossOrigin = "anonymous"; }
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error("script blocked or unreachable"));
+    document.head.appendChild(s);
+  });
+}
 
 // ---------- State ----------
 const state = {
@@ -28,7 +82,7 @@ const state = {
   gain: 0, loss: 0,     // meters
 };
 
-let map, routeLayer, routeCasing, fallbackLayer, previewLayer, hoverMarker, sightLayer, startMarker, stopsLayer;
+let map, routeLayer, routeCasing, fallbackLayer, previewLayer, escapeLayer, hoverMarker, sightLayer, startMarker, stopsLayer;
 let routeColorLayer;
 const baseLayers = {}; // street | satellite | terrain
 let activeBase = "street";
@@ -116,6 +170,8 @@ function initMap() {
   // Layered so the route reads on any background: dark casing under, faint
   // hover-preview, then the bright route on top.
   previewLayer = L.polyline([], { color: "#2dd4bf", weight: 4, opacity: 0.75, dashArray: "2 7", lineCap: "round" }).addTo(map);
+  // The urban run-out of a previewed ride, so the boring bit is visible first.
+  escapeLayer = L.polyline([], { color: "#d9483b", weight: 5, opacity: 0.8, dashArray: "1 6", lineCap: "round" }).addTo(map);
   routeCasing = L.polyline([], { color: "#10070a", weight: 9, opacity: 0.45, lineCap: "round", lineJoin: "round" }).addTo(map);
   routeLayer = L.polyline([], { color: "#ff6b35", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round" }).addTo(map);
   routeColorLayer = L.layerGroup().addTo(map); // gradient/surface multi-segment colouring, drawn over routeLayer
@@ -185,26 +241,37 @@ function addMapEditControls() {
   const ctrl = L.control({ position: "topright" });
   ctrl.onAdd = () => {
     const div = L.DomUtil.create("div", "map-edit");
+    div.setAttribute("role", "group");
+    div.setAttribute("aria-label", "Route editing");
+    // Labels are emoji + text, so aria-label carries the plain-language name
+    // for screen readers rather than leaving them to read the emoji.
     div.innerHTML =
-      `<button id="mapLoop" title="Route from the last point back to START">🏠 Loop home</button>` +
-      `<button id="mapSave" class="map-save" title="Save this route">💾 Save</button>` +
-      `<button id="mapStops" title="Find café &amp; water stops along your route">☕ Stops</button>` +
-      `<button id="mapWind" class="active" title="Toggle the live wind map overlay">💨 Wind</button>` +
-      `<button id="mapNogo" title="Click a spot on the map to route around it">🚫 Avoid</button>` +
-      `<button id="mapUndo" title="Undo last point (⌘/Ctrl+Z)">↩︎ Undo</button>` +
-      `<button id="mapClear" title="Clear the route">🗑 Clear</button>`;
+      `<button id="mapLoop" aria-label="Loop home" title="Route from the last point back to START">🏠 Loop home</button>` +
+      `<button id="mapSave" class="map-save" aria-label="Save this route" title="Save this route">💾 Save</button>` +
+      `<button id="mapStops" aria-label="Find café and water stops" title="Find café &amp; water stops along your route">☕ Stops</button>` +
+      `<button id="mapWind" class="active" aria-label="Toggle wind overlay" title="Toggle the live wind map overlay">💨 Wind</button>` +
+      `<button id="mapNogo" aria-label="Add an avoid zone" title="Click a spot on the map to route around it">🚫 Avoid</button>` +
+      `<button id="mapRetry" hidden aria-label="Retry routing" title="Try snapping this route to roads again">↻ Retry routing</button>` +
+      `<button id="mapUndo" aria-label="Undo last point" title="Undo last point (⌘/Ctrl+Z)">↩︎ Undo</button>` +
+      `<button id="mapClear" aria-label="Clear the route" title="Clear the route">🗑 Clear</button>`;
     L.DomEvent.disableClickPropagation(div);
     L.DomEvent.on(div.querySelector("#mapLoop"), "click", toggleLoopHome);
     L.DomEvent.on(div.querySelector("#mapSave"), "click", saveCurrentRoute);
     L.DomEvent.on(div.querySelector("#mapStops"), "click", findStops);
     L.DomEvent.on(div.querySelector("#mapWind"), "click", () => setWindOverlayEnabled(!windOverlayEnabled));
     L.DomEvent.on(div.querySelector("#mapNogo"), "click", toggleNogoArmMode);
+    L.DomEvent.on(div.querySelector("#mapRetry"), "click", runRoute);
     L.DomEvent.on(div.querySelector("#mapUndo"), "click", undo);
     L.DomEvent.on(div.querySelector("#mapClear"), "click", clearAll);
     return div;
   };
   ctrl.addTo(map);
   updateEditControls();
+}
+
+function showRouteRetry(show) {
+  const button = document.getElementById("mapRetry");
+  if (button) button.hidden = !show;
 }
 
 // ---------- Nogo / avoid zones ----------
@@ -263,10 +330,12 @@ function addBasemapControl() {
   const ctrl = L.control({ position: "topleft" });
   ctrl.onAdd = () => {
     const div = L.DomUtil.create("div", "basemap-toggle");
+    div.setAttribute("role", "group");
+    div.setAttribute("aria-label", "Base map");
     div.innerHTML =
-      `<button data-base="street" class="active" title="Street map">🗺️</button>` +
-      `<button data-base="satellite" title="Satellite imagery">🛰️</button>` +
-      `<button data-base="terrain" title="Terrain / topographic">🏔️</button>`;
+      `<button data-base="street" class="active" aria-label="Street map" title="Street map">🗺️</button>` +
+      `<button data-base="satellite" aria-label="Satellite imagery" title="Satellite imagery">🛰️</button>` +
+      `<button data-base="terrain" aria-label="Terrain map" title="Terrain / topographic">🏔️</button>`;
     L.DomEvent.disableClickPropagation(div);
     div.querySelectorAll("button").forEach((b) =>
       L.DomEvent.on(b, "click", () => setBasemap(b.dataset.base)));
@@ -290,10 +359,12 @@ function addRouteColorControl() {
   const ctrl = L.control({ position: "topleft" });
   ctrl.onAdd = () => {
     const div = L.DomUtil.create("div", "routecolor-toggle");
+    div.setAttribute("role", "group");
+    div.setAttribute("aria-label", "Route line colour");
     div.innerHTML =
-      `<button data-colormode="team" class="active" title="Team colour">🎨</button>` +
-      `<button data-colormode="gradient" title="Colour by steepness">📈</button>` +
-      `<button data-colormode="surface" title="Colour by road surface">🪨</button>`;
+      `<button data-colormode="team" class="active" aria-label="Colour by team kit" title="Team colour">🎨</button>` +
+      `<button data-colormode="gradient" aria-label="Colour by steepness" title="Colour by steepness">📈</button>` +
+      `<button data-colormode="surface" aria-label="Colour by road surface" title="Colour by road surface">🪨</button>`;
     L.DomEvent.disableClickPropagation(div);
     div.querySelectorAll("button").forEach((b) =>
       L.DomEvent.on(b, "click", () => setRouteColorMode(b.dataset.colormode)));
@@ -310,78 +381,20 @@ function setRouteColorMode(mode) {
   scheduleSavePrefs();
 }
 
-function gradientColor(pct) {
-  const a = Math.abs(pct);
-  if (a < 2) return "#6bbf59";
-  if (a < 4) return "#c7d94a";
-  if (a < 6) return "#f0a02c";
-  if (a < 9) return "#e9642e";
-  if (a < 12) return "#d9483b";
-  return "#7a1f3d";
-}
+// gradientColor / buildGradientSegments / classifySurface / buildSurfaceSegments
+// live in lib.js (pure, unit-tested). Both segment builders merge adjacent
+// same-colour stretches into one polyline: a long route is thousands of
+// coords, and one polyline per coord pair meant thousands of SVG paths.
 
-// One coloured sub-segment per consecutive coord pair, shaded by gradient %.
-function buildGradientSegments(coords) {
-  const segs = [];
-  for (let i = 1; i < coords.length; i++) {
-    const a = coords[i - 1], b = coords[i];
-    if (a[2] == null || b[2] == null) continue;
-    const dist = haversine(a[1], a[0], b[1], b[0]);
-    if (dist < 1) continue;
-    const grade = ((b[2] - a[2]) / dist) * 100;
-    segs.push({ latlngs: [[a[1], a[0]], [b[1], b[0]]], color: gradientColor(grade) });
-  }
-  return segs;
-}
-
-// BRouter's `messages` rows are a sparse subset of `coords` — one row per
-// point where the underlying way (and its tags) changes, not one per
-// polyline vertex. Match each row to the coords index it lands on so the
-// full (smooth) line can still be split into accurately-coloured stretches.
-function buildSurfaceSegments(coords, messages) {
-  if (!messages || messages.length < 2) return null;
-  const header = messages[0];
-  const wIdx = header.indexOf("WayTags");
-  const lonIdx = header.indexOf("Longitude");
-  const latIdx = header.indexOf("Latitude");
-  if (wIdx < 0 || lonIdx < 0 || latIdx < 0) return null;
-
+// Surface colours come from the active KIT, so they're read here (DOM) and
+// handed to the pure builder.
+function surfaceColors() {
   const css = getComputedStyle(document.documentElement);
-  const pavedColor = css.getPropertyValue("--go").trim() || "#2f9e8f";
-  const unpavedColor = css.getPropertyValue("--accent").trim() || "#e9642e";
-  const unknownColor = css.getPropertyValue("--muted").trim() || "#b09a7c";
-  const classify = (tags) => {
-    const t = (tags || "").toLowerCase();
-    const m = t.match(/surface=([a-z_:]+)/);
-    const surf = m ? m[1] : null;
-    if (surf && /(asphalt|paved|concrete|paving_stones|sett|metal|wood|chipseal)/.test(surf)) return pavedColor;
-    if (surf && /(unpaved|gravel|fine_gravel|compacted|ground|dirt|earth|grass|sand|mud|pebblestone|cobblestone|rock|clay)/.test(surf)) return unpavedColor;
-    if (!surf && /highway=(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|service|cycleway)/.test(t)) return pavedColor;
-    return unknownColor;
+  return {
+    paved: css.getPropertyValue("--go").trim() || "#2f9e8f",
+    unpaved: css.getPropertyValue("--accent").trim() || "#e9642e",
+    unknown: css.getPropertyValue("--muted").trim() || "#b09a7c",
   };
-
-  let ci = 0;
-  const boundaries = []; // { idx, color }
-  for (let r = 1; r < messages.length; r++) {
-    const lon = parseFloat(messages[r][lonIdx]) / 1000000;
-    const lat = parseFloat(messages[r][latIdx]) / 1000000;
-    while (ci < coords.length - 1 &&
-           (Math.abs(coords[ci][0] - lon) > 0.00002 || Math.abs(coords[ci][1] - lat) > 0.00002)) {
-      ci++;
-    }
-    boundaries.push({ idx: ci, color: classify(messages[r][wIdx]) });
-  }
-  if (!boundaries.length) return null;
-
-  const segs = [];
-  let prevIdx = 0;
-  for (const b of boundaries) {
-    for (let i = Math.max(prevIdx, 1); i <= b.idx && i < coords.length; i++) {
-      segs.push({ latlngs: [[coords[i - 1][1], coords[i - 1][0]], [coords[i][1], coords[i][0]]], color: b.color });
-    }
-    prevIdx = b.idx + 1;
-  }
-  return segs;
 }
 
 // Recomputes the on-map route colouring for the current mode; called
@@ -397,7 +410,7 @@ function applyRouteColoring() {
   }
   const segs = routeColorMode === "gradient"
     ? buildGradientSegments(state.routeCoords)
-    : buildSurfaceSegments(state.routeCoords, state.messages);
+    : buildSurfaceSegments(state.routeCoords, state.messages, surfaceColors());
   if (!segs || !segs.length) { routeLayer.setStyle({ opacity: 0.95 }); return; }
   routeLayer.setStyle({ opacity: 0 });
   segs.forEach((s) => L.polyline(s.latlngs, {
@@ -516,52 +529,8 @@ function stopGenLoadingAnim() {
 }
 
 // ---------- Waypoints ----------
-// "Round off route" mode: reorders `points` (an array of {lat, lon}) into a
-// short path/loop starting at `anchor`, ignoring the order they were given
-// in — so it doesn't matter what sequence you clicked them in. Nearest-
-// neighbor construction followed by 2-opt refinement (removes crossings);
-// fast and plenty good for the handful of points a rider places by hand.
-function orderPointsByProximity(anchor, points, closeLoop) {
-  if (points.length < 2) return points.slice();
-
-  const dist = (a, b) => haversine(a.lat, a.lon, b.lat, b.lon);
-
-  const remaining = points.slice();
-  const order = [];
-  let cur = anchor;
-  while (remaining.length) {
-    let bi = 0, bd = Infinity;
-    for (let i = 0; i < remaining.length; i++) {
-      const d = dist(cur, remaining[i]);
-      if (d < bd) { bd = d; bi = i; }
-    }
-    cur = remaining.splice(bi, 1)[0];
-    order.push(cur);
-  }
-
-  const tourLen = (seq) => {
-    let d = dist(anchor, seq[0]);
-    for (let i = 1; i < seq.length; i++) d += dist(seq[i - 1], seq[i]);
-    if (closeLoop) d += dist(seq[seq.length - 1], anchor);
-    return d;
-  };
-
-  let best = order;
-  let bestLen = tourLen(best);
-  let improved = true;
-  let guard = 0;
-  while (improved && guard++ < 200) {
-    improved = false;
-    for (let i = 0; i < best.length - 1 && !improved; i++) {
-      for (let j = i + 1; j < best.length; j++) {
-        const next = best.slice(0, i).concat(best.slice(i, j + 1).reverse(), best.slice(j + 1));
-        const len = tourLen(next);
-        if (len < bestLen - 1e-6) { best = next; bestLen = len; improved = true; break; }
-      }
-    }
-  }
-  return best;
-}
+// orderPointsByProximity ("Round off route" mode) lives in lib.js: nearest-
+// neighbour + 2-opt, so the click order of points does not matter.
 
 // Re-renders + re-routes after any waypoint edit, auto-arranging the points
 // first when "Round off route" is on.
@@ -728,364 +697,26 @@ function routingPoints() {
 }
 function pointCount() { return state.waypoints.length ? state.waypoints.length + 1 : 0; }
 
-// "Cycling lanes only (strict)" — a custom BRouter profile (based on their
-// stock "trekking" profile) with one rule added: any way that isn't a
-// dedicated cycleway/cycle lane or a cycling-priority street is excluded
-// outright (cost 10000) rather than just penalized. BRouter's public server
-// doesn't have this bundled, but does support submitting a one-off custom
-// profile script per https://github.com/abrensch/brouter — it's stored
-// server-side under a generated id and then referenced like any other named
-// profile. Uploaded lazily on first use and cached for the session.
-const CYCLELANES_PROFILE_ID = "cyclelanes";
-const CYCLELANES_BRF = `# *** Cycling lanes only (strict) ***
-# *** Based on BRouter's stock "trekking" profile, with one hard rule added:
-# *** any way that is NOT a dedicated cycleway/cycle lane/cycle-priority
-# *** street is excluded outright (cost 10000) rather than just penalized.
-# *** This means routing can fail ("no route found") in areas where dedicated
-# *** cycling infrastructure doesn't connect all the way through — that's
-# *** intentional for this strict mode.
+// Custom profiles (see profiles.js) are uploaded to BRouter's public server on
+// first use and referenced by the id it returns. Cached per session, per profile.
+const customProfileIds = {};
 
----context:global   # following code refers to global config
-
-assign validForBikes = true
-assign   allow_steps              = true
-assign   allow_ferries            = true
-assign   ignore_cycleroutes       = false
-assign   stick_to_cycleroutes     = true
-assign   use_proposed_cycleroutes = false
-assign   avoid_unsafe             = true
-assign   add_beeline              = false
-assign   consider_noise           = false
-assign   consider_river           = false
-assign   consider_forest          = false
-assign   consider_town            = false
-assign   consider_traffic         = false
-assign   consider_elevation       = true
-assign downhillcost       = 60
-assign downhillcutoff     = 1.5
-assign uphillcost         = 0
-assign uphillcutoff       = 1.5
-assign downhillcost       = if consider_elevation then downhillcost else 0
-assign uphillcost         = if consider_elevation then uphillcost else 0
-assign totalMass  = 90
-assign maxSpeed   = 45
-assign S_C_x      = 0.225
-assign C_r        = 0.01
-assign bikerPower = 100
-assign turnInstructionMode          = 1
-assign turnInstructionCatchingRange = 40
-assign turnInstructionRoundabouts   = true
-assign considerTurnRestrictions     = true
-assign correctMisplacedViaPoints = false
-assign correctMisplacedViaPointsDistance = 400
-assign processUnusedTags            = false
-
----context:way   # following code refers to way-tags
-
-assign classifier_none  = 1
-assign classifier_ferry = 2
-
-assign any_cycleroute =
-  if not use_proposed_cycleroutes then
-     if      route_bicycle_icn=yes then true
-     else if route_bicycle_ncn=yes then true
-     else if route_bicycle_rcn=yes then true
-     else if route_bicycle_lcn=yes then true
-     else false
-  else
-     if      route_bicycle_icn=yes|proposed then true
-     else if route_bicycle_ncn=yes|proposed then true
-     else if route_bicycle_rcn=yes|proposed then true
-     else if route_bicycle_lcn=yes|proposed then true
-     else false
-
-assign nodeaccessgranted =
-     if any_cycleroute then true
-     else lcn=yes
-
-assign is_ldcr =
-     if ignore_cycleroutes then false
-     else any_cycleroute
-
-assign hasbikerouteoraccess =
-       or bicycle_road=yes or cyclestreet=yes or bicycle=yes|permissive|designated lcn=yes
-
-assign hascycleway = not
-  and ( or cycleway= cycleway=no|none ) and ( or cycleway:left= cycleway:left=no ) and ( or cycleway:right= cycleway:right=no ) ( or cycleway:both= cycleway:both=no )
-
-assign isbike = or hasbikerouteoraccess hascycleway
-
-#
-# STRICT MODE: true only for ways that are actual dedicated cycling
-# infrastructure or a cycling-priority street — not just any road bikes
-# are legally allowed on.
-#
-assign isdedicatedcycleway =
-  or highway=cycleway
-  or hascycleway
-  or ( and highway=path bicycle=designated )
-  or bicycle_road=yes
-     cyclestreet=yes
-
-assign ispaved = or surface=paved|asphalt|concrete|paving_stones|sett smoothness=excellent|good
-assign isunpaved = not or ispaved or ( and surface= smoothness= ) or surface=fine_gravel|cobblestone smoothness=intermediate|bad
-assign probablyGood = or ispaved and ( or isbike highway=footway ) not isunpaved
-
-assign turncost = if is_ldcr then 0
-                  else if junction=roundabout then 0
-                  else 90
-
-assign initialclassifier =
-     if route=ferry then classifier_ferry
-     else classifier_none
-
-assign initialcost =
-     if ( equal initialclassifier classifier_ferry ) then 10000
-     else 0
-
-assign defaultaccess =
-       if access= then not motorroad=yes
-       else if access=private|no then false
-       else true
-
-assign bikeaccess =
-       if bicycle= then
-       (
-         if bicycle_road=yes then true
-         else if vehicle= then ( if highway=footway then false else defaultaccess )
-         else not vehicle=private|no
-       )
-       else not bicycle=private|no|dismount|use_sidepath
-
-assign footaccess =
-       if bicycle=dismount then true
-       else if foot= then defaultaccess
-       else not foot=private|no|use_sidepath
-
-assign accesspenalty =
-       if bikeaccess then 0
-       else if footaccess then 4
-       else if any_cycleroute then 15
-       else if bicycle=use_sidepath then 25
-       else 10000
-
-assign badoneway =
-       if reversedirection=yes then
-         if oneway:bicycle=yes then true
-         else if oneway= then junction=roundabout
-         else oneway=yes|true|1
-       else oneway=-1
-
-assign onewaypenalty =
-       if ( badoneway ) then
-       (
-         if (
-           and hascycleway
-           or and cycleway:left=lane|track|shared_lane|share_busway
-                  cycleway:left:oneway=no|-1
-           or and cycleway:right=lane|track|shared_lane|share_busway
-                  cycleway:right:oneway=no|-1
-           or and cycleway:both=lane|track|shared_lane|share_busway
-                  or cycleway:left:oneway=no|-1
-                     cycleway:right:oneway=no|-1
-           or cycleway=opposite|opposite_lane|opposite_track
-           or cycleway:left=opposite|opposite_lane|opposite_track
-              cycleway:right=opposite|opposite_lane|opposite_track
-                                                             ) then 0
-         else if ( oneway:bicycle=no                         ) then 0
-         else if ( not footaccess                            ) then 100
-         else if ( junction=roundabout|circular              ) then 60
-         else if ( highway=primary|primary_link              ) then 50
-         else if ( highway=secondary|secondary_link          ) then 30
-         else if ( highway=tertiary|tertiary_link            ) then 20
-         else 4.0
-       )
-       else 0.0
-
-assign traffic_penalty
-   switch consider_traffic
-      switch estimated_traffic_class=       0
-      switch estimated_traffic_class=1|2    0.2
-      switch estimated_traffic_class=3      0.4
-      switch estimated_traffic_class=4      0.6
-      switch estimated_traffic_class=5      0.8
-      switch estimated_traffic_class=6|7    1 99 0
-
-assign noise_penalty
-   switch consider_noise
-     switch estimated_noise_class=  0
-     switch estimated_noise_class=1  0.3
-     switch estimated_noise_class=2  0.5
-     switch estimated_noise_class=3  0.8
-     switch estimated_noise_class=4  1.4
-     switch estimated_noise_class=5  1.7
-     switch estimated_noise_class=6  2 0 0
-
-assign no_river_penalty
-   switch consider_river
-     switch estimated_river_class=  2
-     switch estimated_river_class=1  1.3
-     switch estimated_river_class=2  1
-     switch estimated_river_class=3  0.7
-     switch estimated_river_class=4  0.4
-     switch estimated_river_class=5  0.1
-     switch estimated_river_class=6  0 99 0
-
-assign no_forest_penalty
-   switch consider_forest
-     switch estimated_forest_class=  1
-     switch estimated_forest_class=1  0.5
-     switch estimated_forest_class=2  0.4
-     switch estimated_forest_class=3  0.25
-     switch estimated_forest_class=4  0.15
-     switch estimated_forest_class=5  0.1
-     switch estimated_forest_class=6  0 99 0
-
-assign town_penalty
-   switch consider_town
-     switch estimated_town_class=  0
-     switch estimated_town_class=1  0.5
-     switch estimated_town_class=2  0.9
-     switch estimated_town_class=3  1.2
-     switch estimated_town_class=4  1.3
-     switch estimated_town_class=5  1.4
-     switch estimated_town_class=6  1.6 99 0
-
-assign isresidentialorliving = or highway=residential|living_street living_street=yes
-assign costfactor
-
-  #
-  # STRICT MODE: hard-exclude anything that isn't dedicated cycling
-  # infrastructure, before any of the usual scoring below runs.
-  #
-  if ( not isdedicatedcycleway ) then 10000
-
-  else if ( and highway= not route=ferry ) then 10000
-  else if ( highway=motorway|motorway_link          ) then   10000
-  else if ( highway=proposed|abandoned|construction ) then   10000
-  else min 9999
-
-  add town_penalty
-  add no_forest_penalty
-  add no_river_penalty
-  add noise_penalty
-  add traffic_penalty
-  add max onewaypenalty accesspenalty
-
-  if ( highway=steps ) then ( if allow_steps then 40 else 10000 )
-  else if ( route=ferry   ) then ( if allow_ferries then 5.67 else 10000 )
-  else if ( is_ldcr ) then 1
-  else
-  add ( if stick_to_cycleroutes then 0.5 else 0.05 )
-
-  if      ( highway=pedestrian                ) then ( if isbike then ( if hascycleway then 1.1 else 2.2 ) else 3 )
-  else if ( highway=bridleway                 ) then 5
-  else if ( highway=cycleway                  ) then 1
-  else if ( isresidentialorliving             ) then ( if isunpaved then 1.5 else 1.1 )
-  else if ( highway=service                   ) then ( if isunpaved then 1.6 else 1.3 )
-  else if ( highway=track|road|path|footway ) then
-  (
-    if      ( tracktype=grade1 ) then ( if probablyGood then 1.0 else 1.3 )
-    else if ( tracktype=grade2 ) then ( if probablyGood then 1.1 else 2.0 )
-    else if ( tracktype=grade3 ) then ( if probablyGood then 1.5 else 3.0 )
-    else if ( tracktype=grade4 ) then ( if probablyGood then 2.0 else 5.0 )
-    else if ( tracktype=grade5 ) then ( if probablyGood then 3.0 else 5.0 )
-    else                              ( if probablyGood then 1.0 else 5.0 )
-  )
-  else add ( if ( and avoid_unsafe not isbike ) then 2 else 0 )
-       if ( highway=trunk|trunk_link         ) then ( if isbike then 1.5 else 10  )
-  else if ( highway=primary|primary_link     ) then ( if isbike then 1.2 else  3  )
-  else if ( highway=secondary|secondary_link ) then ( if isbike then 1.1 else 1.6 )
-  else if ( highway=tertiary|tertiary_link   ) then ( if isbike then 1.0 else 1.4 )
-  else if ( highway=unclassified             ) then ( if isbike then 1.0 else 1.3 )
-  else 2.0
-
-assign priorityclassifier =
-  if      ( highway=motorway                          ) then  30
-  else if ( highway=motorway_link                     ) then  29
-  else if ( highway=trunk                             ) then  28
-  else if ( highway=trunk_link                        ) then  27
-  else if ( highway=primary                           ) then  26
-  else if ( highway=primary_link                      ) then  25
-  else if ( highway=secondary                         ) then  24
-  else if ( highway=secondary_link                    ) then  23
-  else if ( highway=tertiary                          ) then  22
-  else if ( highway=tertiary_link                     ) then  21
-  else if ( highway=unclassified                      ) then  20
-  else if ( isresidentialorliving                     ) then  6
-  else if ( highway=service                           ) then  6
-  else if ( highway=cycleway                          ) then  6
-  else if ( or bicycle=designated bicycle_road=yes    ) then  6
-  else if ( highway=track                             ) then if tracktype=grade1 then 6 else 4
-  else if ( highway=bridleway|road|path|footway       ) then  4
-  else if ( highway=steps                             ) then  2
-  else if ( highway=pedestrian                        ) then  2
-  else 0
-
-assign isbadoneway = not equal onewaypenalty 0
-assign isgoodoneway = if reversedirection=yes then oneway=-1
-                      else if oneway= then junction=roundabout else oneway=yes|true|1
-assign isroundabout = junction=roundabout
-assign islinktype = highway=motorway_link|trunk_link|primary_link|secondary_link|tertiary_link
-assign isgoodforcars = if greater priorityclassifier 6 then true
-                  else if ( or isresidentialorliving highway=service ) then true
-                  else if ( and highway=track tracktype=grade1 ) then true
-                  else false
-
-assign classifiermask add          isbadoneway
-                      add multiply isgoodoneway   2
-                      add multiply isroundabout   4
-                      add multiply islinktype     8
-                          multiply isgoodforcars 16
-
-assign dummyUsage = smoothness=
-
----context:node  # following code refers to node tags
-
-assign defaultaccess =
-       if ( access= ) then true
-       else if ( access=private|no ) then false
-       else true
-
-assign bikeaccess =
-       if nodeaccessgranted=yes then true
-       else if bicycle= then
-       (
-         if vehicle= then defaultaccess
-         else not vehicle=private|no
-       )
-       else not bicycle=private|no|dismount
-
-assign footaccess =
-       if bicycle=dismount then true
-       else if foot= then defaultaccess
-       else not foot=private|no
-
-assign initialcost =
-       if or highway=traffic_signals and highway=crossing crossing=traffic_signals then 20
-       else
-       if bikeaccess then 0
-       else ( if footaccess then 100 else 1000000 )
-`;
-
-let cycleLanesProfileId = null;
-async function uploadCycleLanesProfile() {
-  const res = await fetch(`${BROUTER}/profile`, { method: "POST", body: CYCLELANES_BRF });
-  if (!res.ok) throw new Error(`couldn't reach the router to set up strict cycle-lane routing (${res.status})`);
+async function uploadCustomProfile(name) {
+  const source = CUSTOM_PROFILES[name];
+  const res = await fetchReliable(`${BROUTER}/profile`, { method: "POST", body: source });
+  if (!res.ok) throw new Error(`couldn't reach the router to set up ${name} routing (${res.status})`);
   const data = await res.json();
-  if (data.error || !data.profileid) throw new Error(data.error || "router rejected the cycle-lane profile");
+  if (data.error || !data.profileid) throw new Error(data.error || `router rejected the ${name} profile`);
   return data.profileid;
 }
 
-// Resolves a `#profile` select value to the string BRouter's `profile=`
-// param expects — for the built-in named profiles that's a no-op; for the
-// strict cycling-lanes mode it lazily uploads the custom profile script
-// (once per session) and returns the server-assigned id.
+// Resolves a `#profile` select value to the string BRouter's `profile=` param
+// expects: a no-op for built-in named profiles, a lazy upload for custom ones.
 async function resolveProfileParam(profileValue) {
-  if (profileValue !== CYCLELANES_PROFILE_ID) return profileValue;
-  if (cycleLanesProfileId) return cycleLanesProfileId;
-  cycleLanesProfileId = await uploadCycleLanesProfile();
-  return cycleLanesProfileId;
+  if (!CUSTOM_PROFILES[profileValue]) return profileValue;
+  if (customProfileIds[profileValue]) return customProfileIds[profileValue];
+  customProfileIds[profileValue] = await uploadCustomProfile(profileValue);
+  return customProfileIds[profileValue];
 }
 
 // Single BRouter call. Returns { coords:[[lon,lat,ele],...], distance:meters }.
@@ -1096,15 +727,15 @@ async function routeVia(pts, profile) {
   let resolvedProfile = await resolveProfileParam(profile);
   let res, data;
   try {
-    res = await fetch(`${BROUTER}?lonlats=${lonlats}&profile=${encodeURIComponent(resolvedProfile)}${nogosQS}&alternativeidx=0&format=geojson`);
+    res = await fetchReliable(`${BROUTER}?lonlats=${lonlats}&profile=${encodeURIComponent(resolvedProfile)}${nogosQS}&alternativeidx=0&format=geojson`);
     if (!res.ok) throw new Error(`router returned ${res.status}`);
     data = await res.json();
   } catch (err) {
     // The uploaded custom profile may have expired server-side — re-upload once and retry.
-    if (profile === CYCLELANES_PROFILE_ID) {
-      cycleLanesProfileId = null;
+    if (CUSTOM_PROFILES[profile]) {
+      customProfileIds[profile] = null;
       resolvedProfile = await resolveProfileParam(profile);
-      res = await fetch(`${BROUTER}?lonlats=${lonlats}&profile=${encodeURIComponent(resolvedProfile)}${nogosQS}&alternativeidx=0&format=geojson`);
+      res = await fetchReliable(`${BROUTER}?lonlats=${lonlats}&profile=${encodeURIComponent(resolvedProfile)}${nogosQS}&alternativeidx=0&format=geojson`);
       if (!res.ok) throw new Error(`router returned ${res.status}`);
       data = await res.json();
     } else throw err;
@@ -1112,7 +743,7 @@ async function routeVia(pts, profile) {
   const feature = data.features && data.features[0];
   const coords = feature && feature.geometry.coordinates;
   if (!feature || !coords || coords.length < 2) {
-    throw new Error(profile === CYCLELANES_PROFILE_ID
+    throw new Error(profile === "cyclelanes"
       ? "no dedicated cycle lane connects these points"
       : "no route found");
   }
@@ -1121,35 +752,7 @@ async function routeVia(pts, profile) {
   return { coords, distance, messages };
 }
 
-// Break the route down by road surface using BRouter's WayTags, so you can see
-// how much is well-paved vs gravel/unpaved.
-function computeSurface(messages) {
-  if (!messages || messages.length < 2) return null;
-  const header = messages[0];
-  const wIdx = header.indexOf("WayTags");
-  const dIdx = header.indexOf("Distance");
-  if (wIdx < 0 || dIdx < 0) return null;
-  let paved = 0, unpaved = 0, unknown = 0;
-  for (let r = 1; r < messages.length; r++) {
-    const row = messages[r];
-    const dist = parseFloat(row[dIdx]) || 0;
-    const tags = (row[wIdx] || "").toLowerCase();
-    const m = tags.match(/surface=([a-z_:]+)/);
-    const surf = m ? m[1] : null;
-    if (surf && /(asphalt|paved|concrete|paving_stones|sett|metal|wood|chipseal)/.test(surf)) paved += dist;
-    else if (surf && /(unpaved|gravel|fine_gravel|compacted|ground|dirt|earth|grass|sand|mud|pebblestone|cobblestone|rock|clay)/.test(surf)) unpaved += dist;
-    else if (!surf && /highway=(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|service|cycleway)/.test(tags)) paved += dist;
-    else unknown += dist;
-  }
-  const total = paved + unpaved + unknown;
-  if (total <= 0) return null;
-  return {
-    total, pavedM: paved, unpavedM: unpaved,
-    pavedPct: Math.round(paved / total * 100),
-    unpavedPct: Math.round(unpaved / total * 100),
-    unknownPct: Math.round(unknown / total * 100),
-  };
-}
+// computeSurface (paved / unpaved / unknown split from BRouter WayTags) is in lib.js.
 
 function renderSurface(messages) {
   const panel = document.getElementById("surfacePanel");
@@ -1187,31 +790,12 @@ function renderRideTime() {
   el.rideTime.textContent = (h ? `${h}h ` : "") + `${m}m`;
 }
 
-// --- Turn-by-turn cue sheet (from geometry) ---
-function computeCues(coords) {
-  if (!coords || coords.length < 6) return [];
-  const cum = [0];
-  for (let i = 1; i < coords.length; i++) cum.push(cum[i - 1] + haversine(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0]));
-  const brg = (i, j) => bearingFrom({ lat: coords[i][1], lon: coords[i][0] }, { lat: coords[j][1], lon: coords[j][0] });
-  const idxAt = (from, dist, dir) => {
-    let i = from, acc = 0;
-    while (i + dir >= 0 && i + dir < coords.length && acc < dist) { acc += haversine(coords[i][1], coords[i][0], coords[i + dir][1], coords[i + dir][0]); i += dir; }
-    return i;
-  };
-  const cues = []; let lastDist = -999; const span = 35;
-  for (let i = 2; i < coords.length - 2; i++) {
-    const a = idxAt(i, span, -1), b = idxAt(i, span, 1);
-    if (a === i || b === i) continue;
-    const ang = ((brg(i, b) - brg(a, i) + 540) % 360) - 180; // + = right
-    if (Math.abs(ang) < 35) continue;
-    if (cum[i] - lastDist < 90) continue;
-    lastDist = cum[i];
-    const dir = ang > 0 ? "right" : "left";
-    const sev = Math.abs(ang) > 112 ? "Sharp " : Math.abs(ang) < 55 ? "Bear " : "Turn ";
-    cues.push({ km: cum[i] / 1000, dir, text: sev + dir, lat: coords[i][1], lon: coords[i][0] });
-  }
-  return cues;
-}
+// --- Turn-by-turn cue sheet ---
+// computeCues is in lib.js. It infers turns from geometry alone, so it cannot
+// tell a junction from a road bend and its severity wording is approximate.
+// BRouter also returns real turn instructions in `messages`; switching to
+// those would be the proper fix, and is not done here.
+
 function renderCues() {
   const cues = computeCues(state.routeCoords);
   state.cues = cues;
@@ -1431,8 +1015,9 @@ async function fetchStopPhoto(stop) {
 // which would need a paid/keyed API (Google Places, Yelp) we don't have access to.
 function stopDetailsHTML(s) {
   const bits = [];
-  if (s.openingHours) bits.push(`🕐 ${s.openingHours}`);
-  if (s.cuisine) bits.push(`🍽️ ${s.cuisine}`);
+  // Every value here is a raw OSM tag — escaped, since this goes into innerHTML.
+  if (s.openingHours) bits.push(`🕐 ${escapeHTML(s.openingHours)}`);
+  if (s.cuisine) bits.push(`🍽️ ${escapeHTML(s.cuisine)}`);
   if (s.outdoorSeating) bits.push(`🌤️ Outdoor seating`);
   if (s.wheelchair === "yes") bits.push(`♿ Accessible`);
   if (!bits.length) return "";
@@ -1451,7 +1036,7 @@ async function findStops() {
       `node["amenity"~"^(cafe|drinking_water)$"](${bbox});` +
       `node["shop"="bakery"](${bbox});` +
       `);out body 400;`;
-    const res = await fetch(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
+    const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
     if (!res.ok) throw new Error(`overpass ${res.status}`);
     const data = await res.json();
     const all = (data.elements || []).filter((x) => x.lat && x.lon).map((x) => {
@@ -1531,7 +1116,7 @@ function renderSwipeDeck() {
         <span class="swipe-photo-tag" hidden>📷 nearby photo</span>
       </div>
       <div class="swipe-info">
-        <div class="swipe-name">${s.name || STOP_LABEL[s.kind]}</div>
+        <div class="swipe-name">${escapeHTML(s.name || STOP_LABEL[s.kind])}</div>
         <div class="swipe-kind">${STOP_LABEL[s.kind]} · 📍 ${s.km.toFixed(1)} km in</div>
         ${stopDetailsHTML(s)}
       </div>
@@ -1606,8 +1191,9 @@ function renderStops(stops) {
   stopsLayer.clearLayers();
   for (const s of stops) {
     const icon = L.divIcon({ className: "", html: `<div class="stop-marker">${STOP_EMOJI[s.kind] || "☕"}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] });
+    // Leaflet tooltips render HTML, so the OSM name is escaped.
     L.marker([s.lat, s.lon], { icon, keyboard: false })
-      .bindTooltip(`${STOP_EMOJI[s.kind]} ${s.name || STOP_LABEL[s.kind]}`, { direction: "top", offset: [0, -8] })
+      .bindTooltip(`${STOP_EMOJI[s.kind]} ${escapeHTML(s.name || STOP_LABEL[s.kind])}`, { direction: "top", offset: [0, -8] })
       .addTo(stopsLayer);
   }
 }
@@ -1627,6 +1213,7 @@ function recalcRoute() {
     fallbackLayer.setLatLngs([]);
     resetStats();
     setRouteAvailable(false);
+    showRouteRetry(false);
     renderElevation();
     renderSurface(null);
     clearStops();
@@ -1644,6 +1231,7 @@ async function runRoute() {
   if (pts.length < 2) return;
 
   const seq = ++routeSeq;
+  showRouteRetry(false);
   showSpinner(true);
   setStatus("");
 
@@ -1665,11 +1253,13 @@ async function runRoute() {
     renderMidpoints();
     updateRouteExtras();
     setRouteAvailable(true);
+    showRouteRetry(false);
     setStatus(`Snapped to roads · ${(state.distance / 1000).toFixed(1)} km`);
   } catch (err) {
     if (seq !== routeSeq) return;
     // Graceful fallback: straight lines between waypoints so the user still sees something.
     drawFallback(pts);
+    showRouteRetry(true);
     setStatus(`⚠ Couldn't reach the router (${err.message}). Showing straight lines — not road-snapped.`, true);
     toast("Router unreachable — showing straight lines, not road-snapped", "error");
   } finally {
@@ -1719,6 +1309,7 @@ function applyLoadedRoute({ start, waypoints, coords, loop, profile, name, messa
   renderMidpoints();
   updateRouteExtras();
   setRouteAvailable(coords.length > 1);
+  showRouteRetry(false);
   if (coords.length > 1) map.fitBounds(routeLayer.getBounds(), { padding: [40, 40] });
 }
 
@@ -1727,34 +1318,7 @@ function applyLoadedRoute({ start, waypoints, coords, loop, profile, name, messa
 // cycle network), route them as a loop, then iteratively scale the circle until
 // the road distance matches the target.
 
-function mapCenter() {
-  const c = map.getCenter();
-  return { lat: c.lat, lon: c.lng };
-}
-
-// Destination point given start, bearing (deg), and distance (m) — great-circle.
-function destPoint(lat, lon, bearingDeg, distM) {
-  const R = 6371000, rad = Math.PI / 180, deg = 180 / Math.PI;
-  const d = distM / R, br = bearingDeg * rad, p1 = lat * rad, l1 = lon * rad;
-  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(br));
-  const l2 = l1 + Math.atan2(
-    Math.sin(br) * Math.sin(d) * Math.cos(p1),
-    Math.cos(d) - Math.sin(p1) * Math.sin(p2)
-  );
-  return { lat: p2 * deg, lon: ((l2 * deg + 540) % 360) - 180 };
-}
-
-// Initial bearing (deg, 0..360) from start to point p.
-function bearingFrom(start, p) {
-  const rad = Math.PI / 180, deg = 180 / Math.PI;
-  const f1 = start.lat * rad, f2 = p.lat * rad, dl = (p.lon - start.lon) * rad;
-  const y = Math.sin(dl) * Math.cos(f2);
-  const x = Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl);
-  return (Math.atan2(y, x) * deg + 360) % 360;
-}
-
-const COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-const compass = (deg) => COMPASS[Math.round(((deg % 360) + 360) % 360 / 45) % 8];
+// destPoint / bearingFrom / compass are in lib.js.
 
 function elevGainOf(coords) {
   const e = filledElevations(coords);
@@ -1781,7 +1345,7 @@ async function fetchCycleNetwork(start, radiusM) {
     `node(around:${r},${ll})["lcn_ref"];` +
     `node(around:${r},${ll})["ncn_ref"];` +
     `);out body;`;
-  const res = await fetch(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
+  const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
   const points = (data.elements || [])
@@ -1820,7 +1384,7 @@ async function fetchTowns(start, radiusM) {
   const q = `[out:json][timeout:25];(` +
     `node(around:${r},${ll})["place"~"^(town|village|hamlet)$"]["name"];` +
     `);out body;`;
-  const res = await fetch(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
+  const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
   const towns = (data.elements || [])
@@ -1839,6 +1403,9 @@ const SIGHT_EMOJI = {
   ruins: "🏚️", fort: "🏰", monastery: "⛪", manor: "🏰", archaeological_site: "🏺",
   city_gate: "🚪", tower: "🗼", peak: "⛰️", waterfall: "💧",
   windmill: "🌀", watermill: "⚙️", lighthouse: "🗼",
+  // fetchTowns' Overpass results carry OSM's `place` tag (town/village/hamlet),
+  // not `kind` — see destKind below.
+  town: "🏘️", village: "🏘️", hamlet: "🏠",
 };
 const sightEmoji = (kind) => SIGHT_EMOJI[kind] || "⭐";
 
@@ -1868,7 +1435,7 @@ async function fetchSights(start, radiusM) {
     `nwr(around:${r},${ll})["natural"~"^(peak|waterfall)$"];` +
     `nwr(around:${r},${ll})["man_made"~"^(windmill|watermill|lighthouse)$"];` +
     `);out center 350;`;
-  const res = await fetch(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
+  const res = await fetchReliable(OVERPASS, { method: "POST", body: "data=" + encodeURIComponent(q) });
   if (!res.ok) throw new Error(`overpass ${res.status}`);
   const data = await res.json();
   const sights = (data.elements || []).map((e) => {
@@ -1911,90 +1478,102 @@ function renderSights(sights) {
       iconSize: [26, 26], iconAnchor: [13, 13],
     });
     L.marker([s.lat, s.lon], { icon, keyboard: false })
-      .bindTooltip(`${sightEmoji(s.kind)} ${s.name || titleCase(s.kind)}`, { direction: "top", offset: [0, -10] })
+      .bindTooltip(`${sightEmoji(s.kind)} ${escapeHTML(s.name || titleCase(s.kind))}`, { direction: "top", offset: [0, -10] })
       .addTo(sightLayer);
   }
 }
 function clearSights() { if (sightLayer) sightLayer.clearLayers(); }
 
-// A ride out to a town and back via two different corridors: the outbound leg
-// bows one way, the return leg the other, so it reads as a lens/teardrop rather
-// than a circle and barely retraces itself. lensFrac sets how fat it is. When
-// networkPoints are given, the via-points snap to scenic cycle junctions.
-function buildTownLoopWaypoints(start, town, lensFrac, networkPoints) {
-  const d = haversine(start.lat, start.lon, town.lat, town.lon);
-  const theta = bearingFrom(start, town);
-  const w = lensFrac * d; // lens half-width
-  const mid = destPoint(start.lat, start.lon, theta, d * 0.5);
-  let outVia = destPoint(mid.lat, mid.lon, theta + 90, w);
-  let retVia = destPoint(mid.lat, mid.lon, theta - 90, w);
+// ---------- Escape probing ----------
+// Ride a short way out along each of six bearings and see where the town
+// actually ends. Cheap: the probe response carries everything we need.
+const PROBE_BEARINGS = 6;
+const PROBE_MAX_M = 8000;
+const GENERATE_DEADLINE_MS = 45000;
+// Smallest target distance the generator can actually serve. Below this the
+// probe reach's floor (2*ESCAPE_RUN_M = 3000 m, see probeEscapeCorridors)
+// cannot satisfy MAX_ESCAPE_SHARE (escape + return <= half the ride): the
+// break-even point is 2*3000 / 0.5 = 12 km, rounded up to the next slider
+// step for margin. Below it, generation would reliably hit the distance gate
+// or the "no corridor clears" fallback rather than a usable ride.
+const GEN_DIST_MIN_KM = 15;
+
+async function probeEscapeCorridors(start, targetM) {
+  // Floored at 2x the escape-run length: below that, no probe could ever
+  // clear ESCAPE_RUN_M's worth of open road even in principle, so short
+  // targets (the distance input's minimum lets riders ask for very little)
+  // would fail to find a corridor by construction, not by bad luck.
+  const reach = Math.max(2 * ESCAPE_RUN_M, Math.min(PROBE_MAX_M, targetM * 0.25));
+  const bearings = Array.from({ length: PROBE_BEARINGS }, (_, i) => (i * 360) / PROBE_BEARINGS);
+  const probes = [];
+  // Two at a time: BRouter is a free public service.
+  for (let i = 0; i < bearings.length; i += 2) {
+    const batch = bearings.slice(i, i + 2).map(async (bearing) => {
+      const to = destPoint(start.lat, start.lon, bearing, reach);
+      try {
+        const route = await routeVia([start, to], el.profile.value);
+        return { bearing, analysis: analyseRoute(route.messages) };
+      } catch (e) {
+        return null; // water, no through road — that bearing is simply out
+      }
+    });
+    probes.push(...(await Promise.all(batch)));
+  }
+  return rankCorridors(probes.filter(Boolean), targetM);
+}
+
+// Route one candidate and measure it. Returns null if it won't route.
+// The corridor supplies only a bearing and the escape distance that keeps the
+// turnaround beyond town — its exit point is never threaded into the route.
+// `turnaroundRank` (0 = best, 1 = second-best, ...) lets several shape
+// variants for the same corridor ride out to different destinations instead
+// of all sharing the single best-scoring place.
+async function routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank = 0 }) {
+  const escapeM = corridor.analysis.escapeM;
+  const picks = chooseTurnarounds({ start, bearing: corridor.bearing, candidates: places, wantM, escapeM, limit: turnaroundRank + 1 });
+  const turnaround = picks[turnaroundRank] || picks[0]
+    || { ...destPoint(start.lat, start.lon, corridor.bearing, wantM), name: null, kind: "attraction" };
+  const waypoints = buildCandidateWaypoints({ start, turnaround, variant });
+  // "Add scenic cycle detours" — pull the two bow points onto signed cycle
+  // junctions when the rider asked for it. Without this the checkbox is dead UI.
   if (networkPoints && networkPoints.length) {
-    outVia = snapNear(networkPoints, outVia, 0.6 * w + 800) || outVia;
-    retVia = snapNear(networkPoints, retVia, 0.6 * w + 800) || retVia;
+    const tol = 0.6 * haversine(start.lat, start.lon, turnaround.lat, turnaround.lon) * variant.lensFrac + 800;
+    waypoints[1] = snapNear(networkPoints, waypoints[1], tol) || waypoints[1];
+    waypoints[3] = snapNear(networkPoints, waypoints[3], tol) || waypoints[3];
   }
-  return [start, outVia, { lat: town.lat, lon: town.lon }, retVia, start];
-}
+  let route;
+  try { route = await routeVia(waypoints, el.profile.value); }
+  catch (e) { return null; }
 
-function anchorsInSector(list, start, sector, targetM) {
-  return list
-    .map((p) => ({ ...p, d: haversine(start.lat, start.lon, p.lat, p.lon), b: bearingFrom(start, p) }))
-    .filter((p) => {
-      const angDiff = Math.abs(((p.b - sector + 540) % 360) - 180);
-      return angDiff <= 42 && p.d >= targetM * 0.18 && p.d <= targetM * 0.60;
-    })
-    .sort((a, b) => a.d - b.d);
-}
-
-// Plot a ride toward a destination in the given sector, ~targetM total. Prefers a
-// named sightseeing spot as the turnaround (falling back to any sight, then a
-// town). We can't scale a real place's distance, so we hit the target by
-// re-picking which place to ride to: after each routed attempt, nudge the wanted
-// distance by target/actual (Newton step) and choose the place closest to it.
-async function generateDestLoop(start, targetM, sector, sights, towns, networkPoints) {
-  let pool = anchorsInSector(sights.filter((s) => s.name), start, sector, targetM);
-  if (!pool.length) pool = anchorsInSector(sights, start, sector, targetM);
-  if (!pool.length) pool = anchorsInSector(towns.map((t) => ({ ...t, kind: "town" })), start, sector, targetM);
-  if (!pool.length) return null;
-
-  let best = null, bestErr = Infinity;
-  let wantD = targetM * 0.34;
-  const tried = new Set();
-
-  for (let attempt = 0; attempt < 3 && bestErr > 0.10; attempt++) {
-    let dest = null, bd = Infinity;
-    for (const p of pool) {
-      const e = Math.abs(p.d - wantD);
-      if (!tried.has(p) && e < bd) { bd = e; dest = p; }
-    }
-    if (!dest) break;
-    tried.add(dest);
-
-    const lensFrac = 0.12 + Math.random() * 0.10; // gentle, predictable fatness
-    const pts = buildTownLoopWaypoints(start, dest, lensFrac, networkPoints);
-    let route;
-    try { route = await routeVia(pts, el.profile.value); }
-    catch (e) { continue; }
-
-    const err = Math.abs(route.distance - targetM) / targetM;
-    if (err < bestErr) {
-      bestErr = err;
-      best = { ...route, waypoints: pts, town: dest.name || titleCase(dest.kind), destKind: dest.kind || "town", dest };
-    }
-    if (route.distance > 0) {          // steer the wanted distance toward target
-      wantD = Math.max(targetM * 0.18, Math.min(targetM * 0.55, wantD * targetM / route.distance));
-    }
-  }
-  return best;
+  const analysis = analyseRoute(route.messages);
+  const retrace = retraceFraction(route.coords);
+  const { score, parts } = scoreRide({ analysis, retrace });
+  return {
+    ...route, waypoints, analysis, retrace, score, parts,
+    bearing: corridor.bearing,
+    // Reported by the route itself, for the card's "x km to open road" fact.
+    exitPoint: analysis.exitPoint,
+    town: turnaround.name || "open country",
+    // fetchSights results carry `kind`; fetchTowns results carry OSM's
+    // `place` (town/village/hamlet) instead — reading only `kind` here left
+    // every town turnaround falling through to the generic star glyph.
+    destKind: turnaround.place || turnaround.kind || "attraction",
+    dest: turnaround,
+    gain: elevGainOf(route.coords),
+  };
 }
 
 async function generateLoops() {
   const km = parseFloat(el.genDist.value);
   if (!(km > 0)) { setGen("Enter a target distance first.", true); return; }
+  if (km < GEN_DIST_MIN_KM) {
+    setGen(`Enter at least ${GEN_DIST_MIN_KM} km — shorter rides can't clear a corridor out of town.`, true);
+    return;
+  }
 
   const targetM = km * 1000;
   const start = startPoint();
-  const N = 5;
-  const bearingOffset = Math.random() * 360;
+  const deadline = Date.now() + GENERATE_DEADLINE_MS;
 
   genOptions = [];
   el.genResults.innerHTML = "";
@@ -2002,75 +1581,110 @@ async function generateLoops() {
   el.genBtn.disabled = true;
   el.genBtn.classList.add("busy");
   bounceStart();
-  startGenLoadingAnim(start); // draw random "trial" routes while we work
-
+  startGenLoadingAnim(start);
   const finish = () => { el.genBtn.disabled = false; el.genBtn.classList.remove("busy"); stopGenLoadingAnim(); };
 
-  // Find sightseeing spots to ride out to. Only fall back to a towns lookup when
-  // sights are sparse — keeps it to a single Overpass query in the common case
-  // (two at once trips Overpass's concurrent-request limit).
-  setGen("Finding sights to ride to…");
-  let sights = [], sightsFailed = false;
-  try { sights = await fetchSights(start, targetM * 0.6); } catch (e) { sightsFailed = true; }
-  let towns = [], townsFailed = false;
-  if (sights.length < 10) {
-    setGen("Finding places to ride to…");
-    try { towns = await fetchTowns(start, targetM * 0.6); } catch (e) { townsFailed = true; }
-  }
-  if (!sights.length && !towns.length) {
+  // 1 + 2. Which way is out of town, and where is worth riding to? These are
+  // independent, and measured wildly asymmetric: six BRouter probes take about
+  // 5 s (1.6 s each, two at a time) while the Overpass places lookup takes
+  // ~29 s. Run sequentially they ate the whole 45 s budget and only three
+  // candidates ever got routed. Overlapped, the probes hide inside the
+  // Overpass wait. The two Overpass calls stay serialised with each other —
+  // firing them together trips Overpass's concurrent-request limit.
+  setGen(`Probing ${PROBE_BEARINGS} ways out of town…`);
+  const [corridors, placeData] = await Promise.all([
+    probeEscapeCorridors(start, targetM),
+    (async () => {
+      let places = [];
+      try { places = await fetchSights(start, targetM * 0.6); } catch (e) { /* enhancement only */ }
+      if (places.length < 10) {
+        try { places = places.concat(await fetchTowns(start, targetM * 0.6)); } catch (e) { /* ditto */ }
+      }
+      let networkPoints = null;
+      if (el.useNetwork.checked) {
+        try {
+          const np = await fetchCycleNetwork(start, targetM * 0.5);
+          if (np.length >= 6) networkPoints = np;
+        } catch (e) { /* best-effort: the ride works without it */ }
+      }
+      return { places, networkPoints };
+    })(),
+  ]);
+  const places = placeData.places;
+  const networkPoints = placeData.networkPoints;
+  // rankCorridors falls back to its best-available ranking (escapeCost null
+  // on every entry) when no probe cleared the escape-run threshold at all —
+  // these rides stay urban by construction, not by bad luck, so say so.
+  const corridorsStayUrban = corridors.length > 0 && corridors.every((c) => c.escapeCost == null);
+  // The probing + Overpass phase alone can eat the whole budget on a slow
+  // connection. Left unchecked, the candidate loop below breaks on its first
+  // iteration and the rider gets the same generic "couldn't plot rides here"
+  // as a genuinely hopeless start point — a timeout misreported as a routing
+  // failure. Give it its own honest message instead.
+  if (Date.now() > deadline) {
     finish();
-    if (sightsFailed || townsFailed) {
-      setGen("Couldn't reach Overpass — try again in a moment.", true);
-      showCrash("Couldn't reach Overpass (the map data service) to find places to ride to. It might be busy — try again in a moment.");
-    } else {
-      setGen("No sights or towns found near here — try a different spot or distance.", true);
-      toast("No rides found here — try another spot or distance", "info");
-    }
+    setGen("Ran out of time reaching BRouter/Overpass — check your connection and try again.", true);
+    toast("Timed out before any ride could be plotted", "error");
     return;
   }
-
-  // Optional scenic via-snapping to the cycle network.
-  let networkPoints = null;
-  if (el.useNetwork.checked) {
-    try {
-      const np = await fetchCycleNetwork(start, targetM * 0.5);
-      if (np.length >= 6) networkPoints = np;
-    } catch (e) { /* scenic snapping is best-effort */ }
+  if (corridors.length < 2) {
+    finish();
+    setGen("Couldn't find a clear way out of town from here — try moving the START pin, or a longer distance.", true);
+    toast("No good way out of town from this spot", "error");
+    return;
+  }
+  // 3. Candidates: the best corridors, three shapes each, spread across the
+  // top two turnarounds so not every shape rides out to the same place.
+  // (variant 0 and 2 use the best-scoring turnaround, variant 1 the runner-up.)
+  const plan = [];
+  for (const corridor of corridors.slice(0, 3)) {
+    SHAPE_VARIANTS.forEach((variant, i) => plan.push({ corridor, variant, turnaroundRank: i % 2 }));
   }
 
-  const used = new Set();
-  let idx = 0, tries = 0;
-  while (genOptions.length < N && tries < N + 8) {
-    setGen(`Plotting ride ${genOptions.length + 1} of ${N}…`);
-    const sector = (bearingOffset + idx * (360 / N)) % 360;
-    idx++; tries++;
-    const availSights = sights.filter((s) => !used.has(s.name + s.lat));
-    const opt = await generateDestLoop(start, targetM, sector, availSights, towns, networkPoints);
-    if (opt && opt.coords.length > 1) {
-      used.add(opt.dest.name + opt.dest.lat);
-      opt.bearing = sector;
-      opt.gain = elevGainOf(opt.coords);
-      opt.network = !!networkPoints;
-      // Named sights within 200 m of the route — the ones you actually pass —
-      // ranked by how eye-catching they are and capped so the map stays legible.
-      opt.sights = sightsAlong(opt.coords, sights, 200)
-        .filter((s) => s.name)
-        .sort((a, b) => sightWeight(b.kind) - sightWeight(a.kind))
-        .slice(0, 24);
-      genOptions.push(opt);
-      renderOptionCard(opt, genOptions.length - 1);
+  const scored = [];
+  for (let i = 0; i < plan.length; i++) {
+    if (Date.now() > deadline) { setGen("Taking too long — showing what's ready."); break; }
+    setGen(`Plotting ride ${i + 1} of ${plan.length}…`);
+    const { corridor, variant, turnaroundRank } = plan[i];
+    // Aim the turnaround so the loop lands on target, then correct once.
+    const escapeFloorM = corridor.analysis.escapeM || 0;
+    let wantM = Math.max(escapeFloorM + 1000, targetM * 0.30);
+    let candidate = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank });
+    if (candidate && candidate.distance > 0 && !withinDistanceGate(candidate.distance, targetM)) {
+      wantM = Math.max(escapeFloorM + 1000, Math.min(targetM * 0.55, wantM * targetM / candidate.distance));
+      const retry = await routeCandidate({ start, corridor, variant, targetM, places, wantM, networkPoints, turnaroundRank });
+      if (retry && Math.abs(retry.distance - targetM) < Math.abs(candidate.distance - targetM)) candidate = retry;
     }
+    if (candidate) scored.push(candidate);
   }
+
+  // 4. Gate on distance, rank on quality, keep the best five.
+  let keep = scored.filter((c) => withinDistanceGate(c.distance, targetM));
+  let relaxed = false;
+  if (!keep.length) { keep = scored.filter((c) => withinDistanceGate(c.distance, targetM, 0.25)); relaxed = true; }
+  keep.sort((a, b) => b.score - a.score);
+  genOptions = keep.slice(0, 5);
+
+  genOptions.forEach((opt, i) => {
+    opt.sights = sightsAlong(opt.coords, places, 200)
+      .filter((s) => s.name)
+      .sort((a, b) => sightWeight(b.kind) - sightWeight(a.kind))
+      .slice(0, 24);
+    renderOptionCard(opt, i);
+  });
 
   finish();
   if (!genOptions.length) {
     setGen("Couldn't plot rides here — try another spot or distance.", true);
     toast("No rides found here — try another spot or distance", "error");
-  } else {
-    const seen = new Set(genOptions.flatMap((o) => o.sights.map((s) => s.name + s.lat)));
-    setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready · click one to load it.`);
-    toast(`${genOptions.length} rides past ${seen.size} sights ready`, "success");
+    return;
   }
+  const best = genOptions[0];
+  const escapeKm = best.analysis.escapeM == null ? null : (best.analysis.escapeM / 1000).toFixed(1);
+  setGen(`${genOptions.length} ride${genOptions.length > 1 ? "s" : ""} ready, best first`
+    + (escapeKm && !corridorsStayUrban ? ` · open road after ${escapeKm} km` : " · these stay fairly urban")
+    + (relaxed ? " · distances are off target here" : ""));
+  toast(`Best ride: ${(best.distance / 1000).toFixed(1)} km, ${best.analysis.lights} traffic light${best.analysis.lights === 1 ? "" : "s"}`, "success");
 }
 
 // Small normalized SVG sketch of a route's shape for the option card.
@@ -2100,14 +1714,19 @@ function miniThumb(coords) {
 }
 
 function renderOptionCard(opt, i) {
+  const a = opt.analysis || {};
+  const lights = a.lights || 0;
+  const escape = a.escapeM == null ? "stays urban" : `${(a.escapeM / 1000).toFixed(1)} km to open road`;
+  const sights = (opt.sights || []).length;
   const card = document.createElement("button");
-  card.className = "route-card";
+  card.className = "route-card" + (i === 0 ? " route-best" : "");
   card.dataset.idx = String(i);
   card.innerHTML = `
     <div class="route-thumb">${miniThumb(opt.coords)}</div>
     <div class="route-meta">
-      <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km</span>
-      <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${opt.town || "open country"}</span> · 👁 ${opt.sights.length} · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
+      <span class="route-dist">${(opt.distance / 1000).toFixed(1)} km${i === 0 ? '<span class="route-badge">best</span>' : ""}</span>
+      <span class="route-sub">${sightEmoji(opt.destKind)} <span class="chip">${escapeHTML(opt.town || "open country")}</span> · ⛰ ${Math.round(opt.gain)} m · ${compass(opt.bearing)}</span>
+      <span class="route-facts">🚦 ${lights} · 🛣 ${escape} · ${Math.round((a.smoothFrac || 0) * 100)}% tarmac${sights ? ` · 👁 ${sights}` : ""}</span>
     </div>`;
   card.addEventListener("click", () => selectOption(i));
   card.addEventListener("mouseenter", () => showPreview(opt));
@@ -2118,9 +1737,15 @@ function renderOptionCard(opt, i) {
 // Faintly trace a candidate loop on the map while its card is hovered.
 function showPreview(opt) {
   previewLayer.setLatLngs(opt.coords.map((c) => [c[1], c[0]]));
+  // Highlight start -> exitPoint: everything before the ride gets good.
+  const exit = opt.exitPoint;
+  if (!exit || !opt.coords.length) { escapeLayer.setLatLngs([]); return; }
+  const idx = findCoordIndices([{ lat: exit.lat, lon: exit.lon }], opt.coords)[0];
+  escapeLayer.setLatLngs(opt.coords.slice(0, Math.max(2, idx + 1)).map((c) => [c[1], c[0]]));
 }
 function hidePreview() {
   previewLayer.setLatLngs([]);
+  escapeLayer.setLatLngs([]);
 }
 
 function selectOption(i) {
@@ -2177,10 +1802,18 @@ function itemToRow(item, userId) {
   };
 }
 
+// Returns true only when the row is definitely in the account — callers use
+// that to decide whether the local copy is still the only copy.
 async function cloudUpload(item) {
-  if (!supa || !currentUser) return;
-  const { error } = await supa.from("routes").insert(itemToRow(item, currentUser.id));
-  if (error) toast(`Couldn't sync "${item.name}" to your account — ${error.message}`, "error");
+  if (!supa || !currentUser) return false;
+  // upsert, not insert: re-syncing a route we already pushed must not fail on
+  // a primary-key conflict.
+  const { error } = await supa.from("routes").upsert(itemToRow(item, currentUser.id));
+  if (error) {
+    toast(`Couldn't sync "${item.name}" to your account — kept on this device`, "error");
+    return false;
+  }
+  return true;
 }
 async function cloudDelete(id) {
   if (!supa || !currentUser) return;
@@ -2188,22 +1821,29 @@ async function cloudDelete(id) {
   if (error) toast(`Couldn't remove that from your account — ${error.message}`, "error");
 }
 
-// Pulls the account's routes down, pushes up any local-only ones (e.g. saved
-// as a guest before signing in), then makes the merged cloud list the local
-// cache — cloud is the source of truth once you're signed in.
+// Pulls the account's routes down and pushes up any local-only ones (e.g.
+// saved as a guest before signing in). Anything that fails to upload stays in
+// the local list — reconcileSavedRoutes keeps local-only rides rather than
+// letting the cloud response overwrite them, so a flaky upload can't delete
+// the only copy of a ride.
 async function syncRoutesFromCloud() {
   if (!supa || !currentUser) return;
-  const { data, error } = await supa.from("routes").select("*").order("created_at", { ascending: false });
+  const fetchRows = () => supa.from("routes").select("*").order("created_at", { ascending: false });
+  const { data, error } = await fetchRows();
   if (error) { toast(`Couldn't load your synced rides — ${error.message}`, "error"); return; }
+
   let cloudItems = data.map(rowToItem);
   const cloudIds = new Set(cloudItems.map((i) => i.id));
   const localOnly = loadSaved().filter((i) => !cloudIds.has(i.id));
   if (localOnly.length) {
-    for (const item of localOnly) await cloudUpload(item);
-    const refetch = await supa.from("routes").select("*").order("created_at", { ascending: false });
-    if (!refetch.error) cloudItems = refetch.data.map(rowToItem);
+    let uploaded = 0;
+    for (const item of localOnly) if (await cloudUpload(item)) uploaded++;
+    if (uploaded) {
+      const refetch = await fetchRows();
+      if (!refetch.error) cloudItems = refetch.data.map(rowToItem);
+    }
   }
-  persistSaved(cloudItems);
+  persistSaved(reconcileSavedRoutes(cloudItems, loadSaved()));
   renderSavedList();
 }
 
@@ -2212,7 +1852,7 @@ function renderAccountBar() {
   el.accountBar.hidden = false;
   if (currentUser) {
     el.accountBar.innerHTML = `
-      <span class="account-email" title="${currentUser.email}">👤 ${currentUser.email}</span>
+      <span class="account-email" title="${escapeAttr(currentUser.email)}">👤 ${escapeHTML(currentUser.email)}</span>
       <button id="signOutBtn" class="ghost mini">Sign out</button>`;
     $("signOutBtn").addEventListener("click", signOut);
   } else {
@@ -2246,15 +1886,29 @@ function closeAuthModal() { el.authModal.hidden = true; }
 
 async function signOut() {
   if (supa) await supa.auth.signOut();
-  // Clear the locally-cached (cloud-derived) list so a shared device doesn't
-  // keep showing the previous account's rides after sign-out.
-  persistSaved([]);
+  // Drop the locally-cached copies of rides that are safe in the account, so a
+  // shared device doesn't keep showing them — but keep any ride that never
+  // made it to the cloud, since this is its only copy.
+  const kept = unsyncedRoutes(loadSaved());
+  persistSaved(kept);
   renderSavedList();
-  toast("Signed out — your rides are safely stored in your account.", "info");
+  toast(kept.length
+    ? `Signed out — ${kept.length} unsynced ride${kept.length > 1 ? "s" : ""} kept on this device.`
+    : "Signed out — your rides are safely stored in your account.", "info");
 }
 
-function initAuth() {
-  if (!supa) { renderAccountBar(); return; }
+async function initAuth() {
+  if (!cloudConfigured()) { renderAccountBar(); return; }
+  try {
+    await loadScript(SUPABASE_SDK_URL, SUPABASE_SDK_SRI);
+    supa = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  } catch (e) {
+    // Offline, blocked, or a tampered bundle failing its integrity check.
+    // Saving still works; it just stays on this device.
+    renderAccountBar();
+    toast("Cloud sync is unavailable — your rides are still saved on this device.", "info");
+    return;
+  }
 
   document.querySelectorAll(".auth-tab").forEach((t) =>
     t.addEventListener("click", () => { authMode = t.dataset.tab; updateAuthFormMode(); el.authError.hidden = true; el.authNote.hidden = true; }));
@@ -2315,7 +1969,7 @@ function initAuth() {
     renderAccountBar();
     if (currentUser && !cloudSyncedOnce) { cloudSyncedOnce = true; syncRoutesFromCloud(); }
     if (!currentUser) cloudSyncedOnce = false;
-    if (event === "SIGNED_OUT") { persistSaved([]); renderSavedList(); }
+    if (event === "SIGNED_OUT") { persistSaved(unsyncedRoutes(loadSaved())); renderSavedList(); }
   });
 
   supa.auth.getSession().then(({ data }) => {
@@ -2358,7 +2012,14 @@ function saveCurrentRoute() {
   try { persistSaved(saved); }
   catch (e) { toast("Couldn't save — storage full? Delete some routes.", "error"); return; }
   renderSavedList();
-  if (currentUser) cloudUpload(item);
+  if (currentUser) {
+    // Mark it synced once the account actually has it, so signing out doesn't
+    // discard a ride whose upload failed.
+    cloudUpload(item).then((ok) => {
+      if (!ok) return;
+      persistSaved(loadSaved().map((r) => (r.id === item.id ? { ...r, synced: true } : r)));
+    });
+  }
   toast(`Saved "${item.name}" · ${(item.distance / 1000).toFixed(1)} km`, "success");
   playRideAnimation();
 }
@@ -2402,32 +2063,18 @@ function playRideAnimation() {
 }
 
 // ---------- Share route via link ----------
-// Encodes just the waypoints (not the full polyline) into the URL hash, so the
-// link stays short; opening it re-routes through BRouter to rebuild the ride.
+// Gathers the current ride into a share payload; encodeRoutePayload and
+// decodeRouteHash (its inverse) are in lib.js.
 function encodeRouteHash() {
   if (state.waypoints.length < 1) return null;
   const round = (p) => [+p.lat.toFixed(5), +p.lon.toFixed(5)];
-  const payload = {
+  return encodeRoutePayload({
     s: round(startPoint()),
     w: state.waypoints.map(round),
     l: el.loop.checked ? 1 : 0,
     p: el.profile.value,
     n: (el.routeName.value || "").slice(0, 60),
-  };
-  return btoa(encodeURIComponent(JSON.stringify(payload)));
-}
-
-function decodeRouteHash(hash) {
-  try {
-    const json = decodeURIComponent(atob(hash));
-    const d = JSON.parse(json);
-    if (!Array.isArray(d.s) || !Array.isArray(d.w)) return null;
-    return {
-      start: { lat: d.s[0], lon: d.s[1] },
-      waypoints: d.w.map((p) => ({ lat: p[0], lon: p[1] })),
-      loop: !!d.l, profile: d.p || "fastbike", name: d.n || "Shared ride",
-    };
-  } catch (e) { return null; }
+  });
 }
 
 async function copyToClipboard(text) {
@@ -2531,30 +2178,7 @@ function renderSavedList() {
 }
 
 // ---------- Stats ----------
-function haversine(lat1, lon1, lat2, lon2) {
-  const R = 6371000, toRad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * toRad, dLon = (lon2 - lon1) * toRad;
-  const a = Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(a));
-}
-
-// BRouter occasionally returns points with no elevation (e.g. at waypoint
-// junctions). Carry the last known value forward (and back-fill any leading
-// gaps) so stats, the profile, and the GPX stay continuous. Returns null only
-// if there is no elevation data at all (e.g. straight-line fallback).
-function filledElevations(coords) {
-  const out = new Array(coords.length).fill(null);
-  let last = null;
-  for (let i = 0; i < coords.length; i++) {
-    if (coords[i][2] != null) last = coords[i][2];
-    out[i] = last;
-  }
-  const firstKnown = out.find((v) => v != null);
-  if (firstKnown == null) return null;
-  for (let i = 0; i < out.length && out[i] == null; i++) out[i] = firstKnown;
-  return out;
-}
+// haversine and filledElevations are in lib.js.
 
 function computeStatsFromCoords(coords) {
   let dist = 0, gain = 0, loss = 0;
@@ -2583,72 +2207,14 @@ function resetStats() {
   el.distance.textContent = "0.0 km";
   el.gain.textContent = "0 m";
   el.loss.textContent = "0 m";
+  // Point count too — clearAll() resets stats without going through
+  // recalcRoute(), so otherwise the old count stayed on screen after 🗑 Clear.
+  el.points.textContent = String(pointCount());
 }
 
 // ---------- Elevation profile (inline SVG) ----------
-// Tour de France–style climb categorisation from the FIETS coefficient
-// (gain_m^2 / (length_m * 10)). Finds turning points in the smoothed profile
-// and scores each uphill stretch between a low and a high point.
-const CLIMB_CATS = [
-  { min: 8, cat: "HC", color: "#d9483b" },
-  { min: 6, cat: "1", color: "#e9642e" },
-  { min: 4.5, cat: "2", color: "#edb03a" },
-  { min: 3, cat: "3", color: "#6bbf59" },
-  { min: 1.5, cat: "4", color: "#4aa3ff" },
-];
-function computeClimbs(xs, eles) {
-  const n = eles.length;
-  if (n < 6) return [];
-  const smooth = eles.map((_, i) => {
-    const a = Math.max(0, i - 2), b = Math.min(n - 1, i + 2);
-    let sum = 0, count = 0;
-    for (let j = a; j <= b; j++) { sum += eles[j]; count++; }
-    return sum / count;
-  });
-
-  // Mark each inter-point span as "climbing" when its gradient clears a
-  // minimum threshold (Strava-style), then merge spans separated by only a
-  // short non-climbing gap so one climb with a brief flat/dip isn't split.
-  const minGrade = 2.5, maxGapM = 200;
-  const spans = [];
-  for (let i = 0; i < n - 1; i++) {
-    const d = xs[i + 1] - xs[i];
-    if (d <= 0) continue;
-    const grade = ((smooth[i + 1] - smooth[i]) / d) * 100;
-    spans.push({ i, j: i + 1, climbing: grade >= minGrade, d });
-  }
-
-  const runs = [];
-  let cur = null;
-  for (const s of spans) {
-    if (s.climbing) {
-      if (!cur) cur = { startI: s.i, endI: s.j, gapM: 0 };
-      else { cur.endI = s.j; cur.gapM = 0; }
-    } else if (cur) {
-      cur.gapM += s.d;
-      if (cur.gapM > maxGapM) { runs.push(cur); cur = null; }
-      else { cur.endI = s.j; } // bridge the small gap, keep extending
-    }
-  }
-  if (cur) runs.push(cur);
-
-  const climbs = [];
-  for (const r of runs) {
-    const gain = eles[r.endI] - eles[r.startI];
-    const lengthM = xs[r.endI] - xs[r.startI];
-    if (gain < 20 || lengthM < 200) continue;
-    const coeff = (gain * gain) / (lengthM * 10);
-    const tier = CLIMB_CATS.find((c) => coeff >= c.min);
-    if (!tier) continue; // below Cat 4 — not worth a badge
-    climbs.push({
-      startX: xs[r.startI], endX: xs[r.endI], peakIdx: r.endI,
-      gainM: Math.round(gain), lengthKm: +(lengthM / 1000).toFixed(1),
-      gradePct: +((gain / lengthM) * 100).toFixed(1),
-      cat: tier.cat, color: tier.color,
-    });
-  }
-  return climbs;
-}
+// computeClimbs + CLIMB_CATS (Tour de France-style categories from the FIETS
+// coefficient) are in lib.js.
 
 function renderElevation() {
   const coords = state.routeCoords;
@@ -2750,45 +2316,18 @@ function hideElevCursor() {
 }
 
 // ---------- GPX export ----------
+// Collects the current ride and hands it to buildGPXDocument in lib.js.
+// NOTE: the file carries both a <trk> (the ride) and a <rte> (turn cues).
+// That combination is not verified on real hardware — some units may import it
+// as two separate items. Worth checking on a device before relying on the cues.
 function buildGPX() {
-  const name = (el.routeName.value || "Road ride").trim();
-  const esc = (s) => s.replace(/[<>&'"]/g, (c) =>
-    ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" }[c]));
-  const time = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-
-  const eles = filledElevations(state.routeCoords);
-  const trkpts = state.routeCoords.map((c, i) => {
-    const lat = c[1].toFixed(7), lon = c[0].toFixed(7);
-    const ele = eles ? `<ele>${eles[i].toFixed(1)}</ele>` : "";
-    return `      <trkpt lat="${lat}" lon="${lon}">${ele}</trkpt>`;
-  }).join("\n");
-
-  // Turn cue sheet as a <rte> of named route points (device turn prompts).
-  const cues = state.cues || computeCues(state.routeCoords);
-  const rte = cues.length ? `
-  <rte>
-    <name>${esc(name)} — cues</name>
-${cues.map((c) => `    <rtept lat="${c.lat.toFixed(7)}" lon="${c.lon.toFixed(7)}"><name>${esc(c.text)}</name><type>${c.dir}</type></rtept>`).join("\n")}
-  </rte>` : "";
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="Rouleur"
-     xmlns="http://www.topografix.com/GPX/1/1"
-     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-     xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd">
-  <metadata>
-    <name>${esc(name)}</name>
-    <time>${time}</time>
-  </metadata>
-  <trk>
-    <name>${esc(name)}</name>
-    <type>cycling</type>
-    <trkseg>
-${trkpts}
-    </trkseg>
-  </trk>${rte}
-</gpx>
-`;
+  return buildGPXDocument({
+    name: (el.routeName.value || "Road ride").trim(),
+    coords: state.routeCoords,
+    eles: filledElevations(state.routeCoords),
+    cues: state.cues || computeCues(state.routeCoords),
+    time: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+  });
 }
 
 function exportGPX() {
@@ -2839,13 +2378,21 @@ async function importGPXFile(file) {
     const first = coords[0], last = coords[coords.length - 1];
     const isLoop = haversine(first[1], first[0], last[1], last[0]) < 50; // ~same point
 
+    // Reduce the track to a handful of shape-preserving waypoints (lib.js).
+    // Keeping only start + finish used to mean the first edit re-routed
+    // start -> finish and threw the imported ride away.
+    const shape = simplifyToWaypoints(coords, 12);
+    // The START pin takes the first point; on a loop the closing point is the
+    // start again, so drop it and let the loop toggle close the ride instead.
+    const waypoints = shape.slice(1, isLoop ? -1 : undefined);
+
     applyLoadedRoute({
       start: { lat: first[1], lon: first[0] },
-      waypoints: [{ lat: last[1], lon: last[0] }],
+      waypoints,
       coords, loop: isLoop, name,
     });
     savePrefs();
-    toast(`Imported "${name || "route"}" · ${(state.distance / 1000).toFixed(1)} km — click the map to keep editing`, "success");
+    toast(`Imported "${name || "route"}" · ${(state.distance / 1000).toFixed(1)} km — drag a point to reshape it`, "success");
   } catch (e) {
     toast(`Couldn't import that GPX file — ${e.message}`, "error");
   }
@@ -2976,6 +2523,7 @@ function savePrefs() {
     mode: document.documentElement.getAttribute("data-mode") || "retro",
     basemap: activeBase,
     routeColorMode,
+    profileMigration: loadPrefs().profileMigration,
   };
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
 }
@@ -3030,16 +2578,28 @@ function setMode(name) {
 }
 
 function applyPrefs() {
-  const p = loadPrefs();
+  const stored = loadPrefs();
+  const p = migrateProfilePref(stored);
+  if (p.profile !== stored.profile || p.profileMigration !== stored.profileMigration) {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch {}
+  }
   if (p.routeName != null) el.routeName.value = p.routeName;
-  if (p.profile) el.profile.value = p.profile;
+  // A stored profile that isn't in the dropdown would leave the select's value
+  // as "", and every route would then be requested with `profile=` — BRouter
+  // answers 404 and the whole app looks broken with nothing explaining why.
+  // Fall back to the default instead.
+  if (p.profile && [...el.profile.options].some((o) => o.value === p.profile)) {
+    el.profile.value = p.profile;
+  } else {
+    el.profile.value = el.profile.options[0].value;
+  }
   if (typeof p.loop === "boolean") el.loop.checked = p.loop;
   if (typeof p.autoOrder === "boolean") el.autoOrder.checked = p.autoOrder;
   if (typeof p.useNetwork === "boolean") el.useNetwork.checked = p.useNetwork;
   if (p.genDist) syncGenDist(parseFloat(p.genDist));
   if (p.pace) { el.paceSlider.value = p.pace; el.paceLabel.textContent = `${paceKmh()} km/h`; }
   setTheme(p.theme || "retro");
-  setMode(p.mode || "retro");
+  setMode(p.mode || "modern");
   if (p.basemap) setBasemap(p.basemap);
   if (p.routeColorMode) setRouteColorMode(p.routeColorMode);
 }
@@ -3052,10 +2612,10 @@ function bumpDist() {
   l.classList.add("bump");
 }
 
-function syncGenDist(value, from) {
-  let v = Math.max(1, Math.min(300, Math.round(value || 0)));
+function syncGenDist(value) {
+  const v = Math.max(GEN_DIST_MIN_KM, Math.min(300, Math.round(value || 0)));
   el.genDist.value = String(v);
-  el.genSlider.value = String(Math.max(5, Math.min(150, v)));
+  el.genSlider.value = String(Math.max(GEN_DIST_MIN_KM, Math.min(150, v)));
   el.genDistLabel.textContent = `${v} km`;
   bumpDist();
 }
@@ -3109,7 +2669,7 @@ function bind() {
     el.genDistLabel.textContent = `${el.genDist.value || 0} km`;
     bumpDist();
     const v = parseFloat(el.genDist.value);
-    if (v >= 5 && v <= 150) el.genSlider.value = String(Math.round(v));
+    if (v >= GEN_DIST_MIN_KM && v <= 150) el.genSlider.value = String(Math.round(v));
     scheduleSavePrefs();
   });
   el.genBtn.addEventListener("click", generateLoops);

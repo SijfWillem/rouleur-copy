@@ -13,6 +13,9 @@ import Network
 final class LocalServer {
     private var listener: NWListener?
     private let root: URL
+    // Serving files is blocking I/O; keep it off the main thread so the UI
+    // never stalls behind a request.
+    private let queue = DispatchQueue(label: "rouleur.localserver")
 
     init(root: URL) { self.root = root }
 
@@ -20,7 +23,11 @@ final class LocalServer {
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            let listener = try NWListener(using: params, on: .any)
+            // Bind to loopback explicitly. Without this the listener accepts
+            // connections on every interface, which would serve the bundled app
+            // to anyone on the same network for as long as Rouleur is open.
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            let listener = try NWListener(using: params)
             self.listener = listener
             listener.newConnectionHandler = { [weak self] conn in
                 self?.handle(conn)
@@ -32,14 +39,14 @@ final class LocalServer {
                     completion(nil)
                 }
             }
-            listener.start(queue: .main)
+            listener.start(queue: queue)
         } catch {
             completion(nil)
         }
     }
 
     private func handle(_ conn: NWConnection) {
-        conn.start(queue: .main)
+        conn.start(queue: queue)
         receiveRequest(conn, buffer: Data())
     }
 
