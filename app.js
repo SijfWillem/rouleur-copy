@@ -245,16 +245,18 @@ function addMapEditControls() {
     div.setAttribute("role", "group");
     div.setAttribute("aria-label", "Route editing");
     // Labels are emoji + text, so aria-label carries the plain-language name
-    // for screen readers rather than leaving them to read the emoji.
+    // for screen readers rather than leaving them to read the emoji. The text
+    // sits in a .tool-label span so phones can drop to icon-only buttons
+    // without losing the accessible name.
     div.innerHTML =
-      `<button id="mapLoop" aria-label="Loop home" title="Route from the last point back to START">🏠 Loop home</button>` +
-      `<button id="mapSave" class="map-save" aria-label="Save this route" title="Save this route">💾 Save</button>` +
-      `<button id="mapStops" aria-label="Find café and water stops" title="Find café &amp; water stops along your route">☕ Stops</button>` +
-      `<button id="mapWind" class="active" aria-label="Toggle wind overlay" title="Toggle the live wind map overlay">💨 Wind</button>` +
-      `<button id="mapNogo" aria-label="Add an avoid zone" title="Click a spot on the map to route around it">🚫 Avoid</button>` +
-      `<button id="mapRetry" hidden aria-label="Retry routing" title="Try snapping this route to roads again">↻ Retry routing</button>` +
-      `<button id="mapUndo" aria-label="Undo last point" title="Undo last point (⌘/Ctrl+Z)">↩︎ Undo</button>` +
-      `<button id="mapClear" aria-label="Clear the route" title="Clear the route">🗑 Clear</button>`;
+      `<button id="mapLoop" aria-label="Loop home" title="Route from the last point back to START">🏠<span class="tool-label"> Loop home</span></button>` +
+      `<button id="mapSave" class="map-save" aria-label="Save this route" title="Save this route">💾<span class="tool-label"> Save</span></button>` +
+      `<button id="mapStops" aria-label="Find café and water stops" title="Find café &amp; water stops along your route">☕<span class="tool-label"> Stops</span></button>` +
+      `<button id="mapWind" class="active" aria-label="Toggle wind overlay" title="Toggle the live wind map overlay">💨<span class="tool-label"> Wind</span></button>` +
+      `<button id="mapNogo" aria-label="Add an avoid zone" title="Click a spot on the map to route around it">🚫<span class="tool-label"> Avoid</span></button>` +
+      `<button id="mapRetry" hidden aria-label="Retry routing" title="Try snapping this route to roads again">↻<span class="tool-label"> Retry routing</span></button>` +
+      `<button id="mapUndo" aria-label="Undo last point" title="Undo last point (⌘/Ctrl+Z)">↩︎<span class="tool-label"> Undo</span></button>` +
+      `<button id="mapClear" aria-label="Clear the route" title="Clear the route">🗑<span class="tool-label"> Clear</span></button>`;
     L.DomEvent.disableClickPropagation(div);
     L.DomEvent.on(div.querySelector("#mapLoop"), "click", toggleLoopHome);
     L.DomEvent.on(div.querySelector("#mapSave"), "click", saveCurrentRoute);
