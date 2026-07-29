@@ -910,11 +910,84 @@ html[data-mode="modern"] .wp-popup button { border-width: 1px; text-transform: n
   .elev-overlay { left: 8px; right: 8px; }
 }
 
+/* ---------- Phones ----------
+   One column, map first and always on screen, the primary action directly
+   under it. The desktop layout is two fixed-height panes that scroll
+   internally; on a phone that fights the browser, so the whole page scrolls
+   instead and only the map keeps a fixed height. */
 @media (max-width: 560px) {
-  #app { flex-direction: column; }
-  #sidebar { width: 100%; flex: 0 0 auto; max-height: 52vh; border-right: none; border-bottom: 1px solid var(--border); }
-  #mapWrap { flex: 1; min-height: 48vh; }
+  html, body { height: auto; }
+  #app { flex-direction: column; height: auto; min-height: 100%; overflow: visible; }
+
+  #mapWrap {
+    /* The map follows the sidebar in the DOM (right-hand pane on desktop), so
+       it needs an explicit order to sit on top here. The toasts and the three
+       modals are all position:fixed, so they never join this flex flow. */
+    order: 0;
+    flex: 0 0 auto;
+    /* dvh so the map doesn't jump when mobile browser chrome hides on scroll;
+       vh first for anything that doesn't know dvh. */
+    height: 46vh;
+    height: 46dvh;
+    min-height: 260px;
+    border-bottom: var(--border-w) solid var(--border);
+  }
+  #sidebar {
+    order: 1;
+    width: 100%; flex: 0 0 auto;
+    max-height: none; overflow-y: visible;
+    border-right: none;
+    padding: 12px; gap: 10px;
+  }
+
+  /* Reading order below the map: generate a ride, see what you got, do
+     something with it. The wordmark and the KIT picker are decorative and
+     rarely touched, so they sit at the bottom rather than pushing the map off
+     the top of the screen. `#sidebar > *` outranks a bare class selector, so
+     these win regardless of source order. */
+  #sidebar > * { order: 4; }
+  #sidebar > .gen-panel { order: 1; }
+  #sidebar > .stats { order: 2; }
+  #sidebar > .actions { order: 3; }
+  #sidebar > .search-row { order: 5; }
+  #sidebar > .appearance { order: 6; }
+  #sidebar > .hero { order: 7; }
+
+  /* Generate is the reason the app exists on a phone: give it its own full
+     width row and a thumb-sized target instead of sharing one with the km box. */
+  .gen-row { flex-wrap: wrap; }
+  .gen-row input[type="number"] { width: 84px; }
+  .gen-row .go { flex: 1 0 100%; min-height: 52px; font-size: 16px; }
+
+  /* 44px is the smallest comfortable touch target. */
+  .panel button, .actions button { min-height: 44px; }
+  #genSlider { height: 30px; }
+
+  /* On-map tools go icon-only and wrap into a tidy block, instead of eight
+     full-width labelled buttons covering half the map. aria-label and title
+     still carry the plain name. */
+  .map-edit { flex-direction: row; flex-wrap: wrap; justify-content: flex-end; gap: 5px; width: 184px; }
+  .map-edit button { width: 40px; height: 40px; padding: 0; font-size: 17px; }
+  .map-edit .tool-label { display: none; }
+
+  .basemap-toggle button, .routecolor-toggle button { width: 32px; height: 32px; font-size: 14px; }
+
+  /* The climb profile is an overlay on a map that is now less than half the
+     screen — keep it, but shorter, and out of the corners the tools use. */
+  .elev-overlay { left: 8px; right: 8px; bottom: 8px; padding: 7px 10px 8px; }
+  #elevation, .elev-chart, #elevation svg { height: 54px; }
+  .elev-header { font-size: 11px; }
+
+  /* The bike logo is 400x160 of decoration above the fold on a 375px screen. */
+  .hero .logo-bike { display: none; }
+  .hero { padding: 10px 12px; }
+
+  .actions { grid-template-columns: 1fr 1fr; }
 }
+
+/* Three action buttons in a two-column grid leaves the last one stranded at
+   half width; let it span instead. */
+.actions button:last-child:nth-child(odd) { grid-column: 1 / -1; }
 
 /* Landscape phones: the sidebar would eat the whole viewport height, so give
    the map the majority of it and let the controls scroll. */
