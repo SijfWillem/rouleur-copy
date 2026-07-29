@@ -359,11 +359,13 @@ button:disabled:hover { border-color: var(--border); background: var(--panel-2);
   vertical-align: middle;
 }
 
-/* ---------- Search ---------- */
-.search-panel { gap: 10px; }
+/* ---------- Search / start bar ---------- */
 .search-row { display: flex; gap: 8px; }
 .search-row input { flex: 1; }
 #searchBtn { flex: 0 0 auto; width: 42px; padding: 0; font-size: 16px; }
+/* Where-am-I is a utility, not a step: one slim row above the two numbered
+   paths, so it costs a line rather than a whole card. */
+.startbar #locateBtn { flex: 0 0 auto; width: 42px; padding: 0; font-size: 16px; }
 
 /* ---------- Stats ---------- */
 .stats { flex-direction: row; flex-wrap: wrap; gap: 0; padding: 0; overflow: hidden; }
